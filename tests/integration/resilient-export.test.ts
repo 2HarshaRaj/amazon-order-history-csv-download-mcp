@@ -1,4 +1,7 @@
 import { existsSync, readFileSync } from "fs";
+import { access, rm } from "fs/promises";
+import { makeTestDirectory } from "../helpers/temp-directory";
+import { FailureDiagnostics } from "../../src/poc/failure-diagnostics";
 import { join } from "path";
 import { Browser, BrowserContext, chromium } from "playwright";
 import {
@@ -9,6 +12,7 @@ import { FLIGHT_SERVICE_ASIN } from "../../src/poc/flight-booking";
 import { ALEXA_UPGRADE } from "../../src/poc/digital-upgrade";
 import {
   closeBrowser,
+  closeResilientBrowser,
   extractResilientOrder,
   listOrdersWithCoverage,
 } from "../../src/poc/hardened-index-v3";
@@ -137,7 +141,7 @@ testBrowser("resilient producer with offline Chromium", () => {
   });
   const run = (override: Partial<ResilientCliOptions> = {}) => {
     const write = jest.fn(async () => {});
-    const close = jest.fn(async () => closeBrowser());
+    const close = jest.fn(closeResilientBrowser);
     return {
       write,
       close,
@@ -159,6 +163,47 @@ testBrowser("resilient producer with offline Chromium", () => {
       "408-0000000-0000015",
       url.searchParams.get("orderID") ?? id(1),
     ),
+  });
+
+  test("the default resilient runner does not publish when Chromium shutdown rejects", async () => {
+    respond = (url) =>
+      isList(url) ? { html: card(1) + end } : conventional(url);
+    const directory = await makeTestDirectory("resilient-close-");
+    const output = join(
+      directory,
+      "amazon-resilient-results",
+      batchId + ".json",
+    );
+    const close = jest
+      .spyOn(context, "close")
+      .mockRejectedValueOnce(new Error("synthetic shutdown failure"));
+    try {
+      await expect(
+        runResilientExport({ ...options, output }),
+      ).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+      expect(
+        requests.some((url) => url.searchParams.get("orderID") === id(1)),
+      ).toBe(true);
+      expect(close).toHaveBeenCalledTimes(1);
+      await expect(access(output)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  test("legacy browser cleanup retains its best-effort behavior", async () => {
+    respond = () => ({ html: count(0) });
+    await listOrdersWithCoverage(
+      options.startDate,
+      options.endDate,
+      options.maxOrders,
+      new FailureDiagnostics(),
+    );
+    const close = jest
+      .spyOn(context, "close")
+      .mockRejectedValueOnce(new Error("synthetic shutdown failure"));
+    await expect(closeBrowser()).resolves.toBeUndefined();
+    expect(close).toHaveBeenCalledTimes(1);
   });
 
   test("continues complete discovery after an older card, then publishes independently validated outcomes", async () => {
@@ -241,6 +286,9 @@ testBrowser("resilient producer with offline Chromium", () => {
     expect(testRun.write).toHaveBeenCalledTimes(1);
     expect(
       requests.some((url) => url.searchParams.get("orderID") === id(5)),
+    ).toBe(false);
+    expect(
+      requests.some((url) => url.searchParams.get("orderID") === id(2)),
     ).toBe(false);
     expect(JSON.stringify(result)).not.toContain("idempotencyId");
   }, 25000);
@@ -341,6 +389,11 @@ testBrowser("resilient producer with offline Chromium", () => {
       "DISCOVERY_UNPROVEN",
     ],
     [
+      "an older unrelated card has unsupported list-total facts",
+      card(1) + card(2, 1, "", "", "Total unavailable") + end,
+      "DISCOVERY_UNPROVEN",
+    ],
+    [
       "voucher linked to foreign identity",
       voucher(1, 99) + end,
       "ROUTE_UNSAFE",
@@ -357,18 +410,23 @@ testBrowser("resilient producer with offline Chromium", () => {
     12000,
   );
 
-  test("rejects the page ceiling with a remaining Next link even with no selected orders", async () => {
-    respond = (url) => {
-      const page = Number(url.searchParams.get("page") ?? "1");
-      return { html: card(page, 1) + next(page + 1) };
-    };
-    const testRun = run();
-    await expect(testRun.promise).rejects.toMatchObject({
-      reason: "PAGE_CAP_REACHED",
-    });
-    expect(requests.filter(isList)).toHaveLength(20);
-    expect(testRun.write).not.toHaveBeenCalled();
-  }, 45000);
+  test.each([1, 3])(
+    "rejects the page ceiling even when the first page is dated on day %i",
+    async (firstDay) => {
+      respond = (url) => {
+        const page = Number(url.searchParams.get("page") ?? "1");
+        return { html: card(page, page === 1 ? firstDay : 1) + next(page + 1) };
+      };
+      const testRun = run();
+      await expect(testRun.promise).rejects.toMatchObject({
+        reason: "PAGE_CAP_REACHED",
+      });
+      expect(requests.filter(isList)).toHaveLength(20);
+      expect(requests.some(isDetails)).toBe(false);
+      expect(testRun.write).not.toHaveBeenCalled();
+    },
+    45000,
+  );
 
   test("keeps the conservative exactly-50 candidate limit, including unresolved candidates", async () => {
     respond = () => ({

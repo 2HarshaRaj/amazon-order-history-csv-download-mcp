@@ -966,6 +966,50 @@ selected count. A year that cannot be fully enumerated within the page bound
 remains unproven even with a one-day window. An absent or unresolved identity
 never resolves pending work automatically.
 
+#### Operational boundary and evidence needed for a smaller scan
+
+The 20-page year-wide requirement can block unattended catch-up for a busy
+account even when every requested order fits on the first page. At ten cards
+per page, a year with more than 200 displayed records exceeds that bound.
+The same limit applies to a single historical date. An older card can also
+abort discovery if its identity, date, required list facts, or service
+classification cannot be proved. Out-of-window purchase details are never
+opened to extract items. Splitting dates within a year reduces the number of
+selected orders but does not reduce the year-wide discovery work.
+
+The buyer-order URL builder emits year and trailing-month filters. Its
+start/end date parameters are not encoded into the URL, and the repository's
+offline fixtures do not establish the live range or category coverage of a
+trailing-month filter. The existing newest-first cutoff is an assumption,
+and the resilient fixtures put an in-window order after an older card. A
+year count or a pagination offset cannot establish a date boundary.
+
+A supported server-side date filter, or a documented rolling filter that
+provably contains the whole requested window, could reduce the scan. It
+would still need positive end evidence for the filtered result set. A
+cutoff could work only with an authoritative global ordering by purchase
+date and stable pagination, including equal-date records. Observed order on
+a few pages is insufficient. An exact-ID search could support separately
+specified positive retries if it proves the original ID and date. An absent
+search result cannot prove date coverage or resolve a pending order.
+
+Before changing the v1 proof, the minimum owner-approved, list-only inspection
+would establish the following:
+
+- The actual buyer-side controls and public route keys for a recent window
+  and a historical date, with the selected range still present on subsequent
+  pages. Record the purchase-date boundary semantics and local date basis.
+- Whether one result set covers ordinary, Now, digital and service records,
+  including same-day entries across a page boundary. Compare a small bounded
+  sample against an independently enumerated list, keeping identities local.
+- A count bound to the filter, an explicit terminal pager, or authoritative
+  ordering and cursor semantics that prove where an early stop is complete.
+  Record how empty results, equal dates and changing pages are represented.
+
+Share only the public control and route shapes, counts and agreement checks.
+The current code and synthetic evidence establish no narrower coverage
+contract, so version 1 retains whole-year proof and its current limits.
+
 #### Exact envelope shape
 
 All objects are strict. Reject unknown keys, versions, enums, non-finite
@@ -1034,7 +1078,7 @@ the unresolved set stay outside that consumer.
 | Fatal | `DISCOVERY_UNPROVEN` | Missing or conflicting list facts or incomplete/ambiguous enumeration. |
 | Fatal | `ORDER_CAP_REACHED`, `PAGE_CAP_REACHED` | The positive coverage conditions could not be met within their bounds. |
 | Fatal | `ROUTE_UNSAFE` | Unsafe origin or route, or contradicted order identity. |
-| Fatal | `SYSTEMIC_FAILURE` | Transport, browser, rate-limit, or unproven error scope. |
+| Fatal | `SYSTEMIC_FAILURE` | Transport, browser startup or shutdown, rate-limit, or unproven error scope. |
 | Fatal | `RESULT_INVALID` | The result or one of its proposed verified orders fails the publishable schema or accounting invariants. |
 | Fatal | `OUTPUT_FAILED` | Private output or atomic publication failed. |
 

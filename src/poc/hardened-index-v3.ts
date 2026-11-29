@@ -1298,8 +1298,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 export async function closeResilientBrowser(): Promise<void> {
-  const healthy = browserContext !== null && page !== null && !page.isClosed();
-  await closeBrowser();
+  const context = browserContext;
+  const healthy = context !== null && page !== null && !page.isClosed();
+  try {
+    await context?.close();
+  } catch {
+    throw new ResilientExportError("SYSTEMIC_FAILURE");
+  }
   if (!healthy) throw new ResilientExportError("SYSTEMIC_FAILURE");
 }
 
