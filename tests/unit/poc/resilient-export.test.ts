@@ -1,0 +1,411 @@
+import { readFile, readdir, rm, writeFile } from "fs/promises";
+import { join } from "path";
+import { makeTestDirectory } from "../../helpers/temp-directory";
+import {
+  parseCliOptions,
+  runResilientExport,
+  type ResilientCliOptions,
+} from "../../../src/poc/export-json";
+import { AuthenticationRequiredError } from "../../../src/poc/hardened-index-v3";
+import {
+  DiagnosticError,
+  type FailureDiagnostics,
+} from "../../../src/poc/failure-diagnostics";
+import {
+  validateResilientResult,
+  writeResilientResult,
+} from "../../../src/poc/resilient-contract";
+import {
+  ResilientExportError,
+  UnresolvedOrderError,
+} from "../../../src/poc/resilient-proof";
+
+const batchId = "01234567-89ab-4cde-8f01-234567890abc";
+const startDate = "2026-01-02",
+  endDate = "2026-01-03";
+const options: ResilientCliOptions = {
+  mode: "resilient",
+  batchId,
+  startDate,
+  endDate,
+  maxOrders: 10,
+  output: join(__dirname, "..", "amazon-resilient-results", batchId + ".json"),
+};
+const orderId = (n: number): string =>
+  "111-0000000-" + String(n).padStart(7, "0");
+const summaries = [1, 2, 3].map((n) => ({
+  orderId: orderId(n),
+  orderDate: startDate,
+}));
+const money = (amount: number) => ({
+  amount,
+  currency: "INR",
+  formatted: "INR " + amount,
+});
+const detail = (id: string, total = 10) => ({
+  orderId: id,
+  orderTotal: money(total),
+  orderTotalSource: "order-detail-grand-total" as const,
+  extractionSource: "order-detail",
+  itemCount: 1,
+  adjustments: [],
+  items: [
+    {
+      asin: "B000000001",
+      productName: "Invented product",
+      quantity: 1,
+      unitPrice: money(10),
+      itemTotal: money(10),
+    },
+  ],
+});
+type Dependencies = NonNullable<Parameters<typeof runResilientExport>[1]>;
+
+function scenario(orders = summaries, outsideWindowCount = 0) {
+  const observedCount = orders.length + outsideWindowCount;
+  const discover = jest.fn<
+    ReturnType<Dependencies["discover"]>,
+    Parameters<Dependencies["discover"]>
+  >();
+  discover.mockResolvedValue({
+    orders,
+    exclusions: [],
+    coverage: {
+      termination: observedCount
+        ? ("DISABLED_NEXT" as const)
+        : ("EMPTY_YEAR" as const),
+      pagesScanned: 1,
+      pageLimit: 20 as const,
+      orderLimit: options.maxOrders,
+      pages: [{ page: 1, records: observedCount, cursor: null }],
+      declaredYearCount: observedCount,
+      observedCount,
+      outsideWindowCount,
+    },
+  });
+  const extract = jest.fn<
+    ReturnType<Dependencies["extract"]>,
+    Parameters<Dependencies["extract"]>
+  >();
+  extract.mockImplementation(async (summary) => detail(summary.orderId));
+  const close = jest.fn(async () => {});
+  const write = jest.fn<
+    ReturnType<Dependencies["write"]>,
+    Parameters<Dependencies["write"]>
+  >();
+  write.mockResolvedValue(undefined);
+  return { discover, extract, close, write };
+}
+
+describe("resilient CLI arguments", () => {
+  const output = join(
+    __dirname,
+    "..",
+    "..",
+    "amazon-resilient-results",
+    batchId + ".json",
+  );
+  const common = [
+    "--start-date",
+    startDate,
+    "--end-date",
+    endDate,
+    "--output",
+    output,
+  ];
+  const optIn = ["--mode", "resilient", "--batch-id", batchId];
+  const unrelatedRoot = join(__dirname, "unrelated");
+  test("default remains strictly the original CLI shape", () => {
+    expect(parseCliOptions(common, unrelatedRoot)).toEqual({
+      startDate,
+      endDate,
+      maxOrders: 20,
+      output,
+    });
+    expect(parseCliOptions([...common, ...optIn], unrelatedRoot)).toMatchObject(
+      {
+        mode: "resilient",
+        batchId,
+      },
+    );
+  });
+  test.each([
+    ["unknown mode", [...common, "--mode", "recovery"]],
+    ["batch without opt-in", [...common, "--batch-id", batchId]],
+    ["absent batch", [...common, "--mode", "resilient"]],
+    ["duplicate flag", [...common, ...optIn, "--output", output]],
+    [
+      "mismatched file",
+      [...common.slice(0, -1), output.replace(".json", ".txt"), ...optIn],
+    ],
+    [
+      "cross year",
+      [...common.slice(0, 3), "2027-01-01", ...common.slice(4), ...optIn],
+    ],
+    ["coerced limit", [...common, ...optIn, "--max-orders", "0xA"]],
+    [
+      "wrong directory",
+      [
+        ...common.slice(0, -1),
+        output.replace("amazon-resilient-results", "elsewhere"),
+        ...optIn,
+      ],
+    ],
+  ])("rejects %s before browser startup", (_name, argv) => {
+    expect(() => parseCliOptions(argv, unrelatedRoot)).toThrow();
+  });
+});
+
+test("verified and unresolved outcomes have isolated traces and bind every selected identity", async () => {
+  const d = scenario();
+  const traces: FailureDiagnostics[] = [];
+  d.extract.mockImplementation(async (summary, trace) => {
+    traces.push(trace);
+    if (summary.orderId === orderId(2))
+      throw new UnresolvedOrderError("HFC_VOUCHER_UNSUPPORTED");
+    return detail(summary.orderId);
+  });
+  const result = await runResilientExport(options, d);
+  expect(result).toMatchObject({
+    schemaVersion: 1,
+    kind: "amazon-in-resilient-export",
+    batchId,
+    disposition: "partial",
+    selected: summaries,
+    outcomes: [
+      { ...summaries[0], status: "verified", order: { orderTotal: 10 } },
+      {
+        ...summaries[1],
+        status: "unresolved",
+        scope: "order",
+        reason: "HFC_VOUCHER_UNSUPPORTED",
+      },
+      { ...summaries[2], status: "verified", order: { orderTotal: 10 } },
+    ],
+    counts: { selected: 3, verified: 2, unresolved: 1, excluded: 0 },
+  });
+  expect(new Set(traces).size).toBe(3);
+  expect(result).not.toHaveProperty("orders");
+  expect(d.close.mock.invocationCallOrder[0]).toBeLessThan(
+    d.write.mock.invocationCallOrder[0],
+  );
+});
+
+test("all-unresolved is partial, while proven empty is complete", async () => {
+  const d = scenario();
+  d.extract.mockRejectedValue(
+    new UnresolvedOrderError("NOW_CANCELLATION_UNSUPPORTED"),
+  );
+  await expect(runResilientExport(options, d)).resolves.toMatchObject({
+    disposition: "partial",
+    counts: { selected: 3, unresolved: 3, verified: 0 },
+  });
+  for (const outsideWindow of [0, 3]) {
+    const empty = scenario([], outsideWindow);
+    await expect(runResilientExport(options, empty)).resolves.toMatchObject({
+      disposition: "complete",
+      selected: [],
+      outcomes: [],
+      coverage: { outsideWindowCount: outsideWindow },
+    });
+    expect(empty.extract).not.toHaveBeenCalled();
+  }
+});
+
+test("only positive reconciliation failures from validated order assembly are local", async () => {
+  const d = scenario();
+  d.extract.mockResolvedValueOnce(detail(orderId(1), 10.03));
+  d.extract.mockResolvedValueOnce(detail(orderId(2), 10.01));
+  const result = await runResilientExport(options, d);
+  expect(result.outcomes[0]).toMatchObject({
+    status: "unresolved",
+    reason: "TOTAL_MISMATCH",
+  });
+  expect(result.outcomes[1]).toMatchObject({
+    status: "verified",
+    order: { orderTotal: 10.01 },
+  });
+  const forged = scenario();
+  forged.extract.mockRejectedValue(
+    new DiagnosticError("reconciliation", "TOTAL_MISMATCH", "discard this"),
+  );
+  await expect(runResilientExport(options, forged)).rejects.toMatchObject({
+    reason: "SYSTEMIC_FAILURE",
+  });
+  expect(forged.write).not.toHaveBeenCalled();
+});
+
+test.each([
+  [new AuthenticationRequiredError(), "AUTHENTICATION_REQUIRED", false],
+  [
+    new DiagnosticError("detail", "DETAIL_ORDER_MISMATCH", "discard this"),
+    "ROUTE_UNSAFE",
+    true,
+  ],
+  [new Error("opaque transport failure"), "SYSTEMIC_FAILURE", true],
+  [new ResilientExportError("ROUTE_UNSAFE"), "ROUTE_UNSAFE", true],
+] as const)(
+  "a fatal failure after a verified order prevents publication (%#)",
+  async (error, reason, closes) => {
+    const d = scenario();
+    d.extract
+      .mockResolvedValueOnce(detail(orderId(1)))
+      .mockRejectedValueOnce(error);
+    await expect(runResilientExport(options, d)).rejects.toMatchObject({
+      reason,
+    });
+    expect(d.extract).toHaveBeenCalledTimes(2);
+    expect(d.close).toHaveBeenCalledTimes(closes ? 1 : 0);
+    expect(d.write).not.toHaveBeenCalled();
+  },
+);
+
+test("a failed browser close or owner-only write prevents a success disposition", async () => {
+  const closing = scenario();
+  closing.close.mockRejectedValueOnce(new Error("close failed"));
+  await expect(runResilientExport(options, closing)).rejects.toMatchObject({
+    reason: "SYSTEMIC_FAILURE",
+  });
+  expect(closing.write).not.toHaveBeenCalled();
+  const writing = scenario();
+  writing.write.mockRejectedValueOnce(new Error("private path detail"));
+  await expect(runResilientExport(options, writing)).rejects.toMatchObject({
+    reason: "OUTPUT_FAILED",
+  });
+});
+
+test("validator refuses unknown versions, bad partitions, money and unallowlisted fields", async () => {
+  const d = scenario();
+  d.extract.mockRejectedValueOnce(
+    new UnresolvedOrderError("HFC_VOUCHER_UNSUPPORTED"),
+  );
+  const valid = await runResilientExport(options, d);
+  const mutations: Array<(value: any) => void> = [
+    (v) => {
+      v.schemaVersion = 2;
+    },
+    (v) => {
+      v.kind = "legacy";
+    },
+    (v) => {
+      v.disposition = "complete";
+    },
+    (v) => {
+      v.window.startDate = "2026-01-01";
+    },
+    (v) => {
+      v.selected[0].orderDate = "2026-02-30";
+    },
+    (v) => {
+      v.coverage.pages[0].records = 2;
+    },
+    (v) => {
+      v.coverage.pages[0].cursor = { kind: "page", value: 2 };
+    },
+    (v) => {
+      v.coverage.declaredYearCount += 1;
+    },
+    (v) => {
+      v.outcomes.pop();
+    },
+    (v) => {
+      v.outcomes[0].reason = "arbitrary";
+    },
+    (v) => {
+      v.outcomes[0].scope = "systemic";
+    },
+    (v) => {
+      v.outcomes[0].rawError = "untrusted";
+    },
+    (v) => {
+      v.outcomes[0].orderId = v.outcomes[1].orderId;
+    },
+    (v) => {
+      v.outcomes[1].order.orderDate = "2026-01-03";
+    },
+    (v) => {
+      v.outcomes[1].order.orderTotal = 11;
+    },
+    (v) => {
+      v.outcomes[1].order.items[0].unitPrice = null;
+    },
+    (v) => {
+      v.outcomes[1].order.items[0].productName = "Claim code: FICTIONAL";
+    },
+    (v) => {
+      v.outcomes[1].order.orderUrl += "&token=synthetic";
+    },
+    (v) => {
+      v.exclusions.push({ ...v.selected[0], reason: "WALLET_FUNDING" });
+    },
+    (v) => {
+      v.counts.selected += 1;
+    },
+  ];
+  for (const mutate of mutations) {
+    const candidate = JSON.parse(JSON.stringify(valid));
+    mutate(candidate);
+    expect(() => validateResilientResult(candidate, options)).toThrow(
+      "RESULT_INVALID",
+    );
+  }
+  expect(() =>
+    validateResilientResult(valid, { ...options, batchId: orderId(9) }),
+  ).toThrow("RESULT_INVALID");
+});
+
+test("README example envelopes pass the same runtime validator", async () => {
+  const readme = await readFile(
+    join(__dirname, "..", "..", "..", "README.md"),
+    "utf8",
+  );
+  const section =
+    readme
+      .split("#### Synthetic complete empty example")[1]
+      ?.split("## Supported Regions")[0] ?? "";
+  const examples = Array.from(
+    section.matchAll(/```json\s*([\s\S]*?)```/g),
+    (match) => JSON.parse(match[1]),
+  );
+  expect(examples).toHaveLength(2);
+  for (const sample of examples) {
+    expect(
+      validateResilientResult(sample, {
+        batchId: sample.batchId,
+        ...sample.window,
+        maxOrders: sample.coverage.orderLimit,
+      }),
+    ).toEqual(sample);
+  }
+});
+
+test("atomic owner-only output has no temporary files and a fatal rerun preserves the prior result", async () => {
+  const root = await makeTestDirectory("resilient-output-");
+  const dir = join(root, "amazon-resilient-results");
+  const output = join(dir, batchId + ".json");
+  try {
+    const d = scenario();
+    const result = await runResilientExport(
+      { ...options, output },
+      { ...d, write: writeResilientResult },
+    );
+    const original = await readFile(output, "utf8");
+    expect(JSON.parse(original)).toEqual(result);
+    expect(await readdir(dir)).toEqual([batchId + ".json"]);
+    d.extract.mockRejectedValueOnce(new Error("fatal"));
+    await expect(
+      runResilientExport(
+        { ...options, output },
+        { ...d, write: writeResilientResult },
+      ),
+    ).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(await readFile(output, "utf8")).toBe(original);
+    expect(await readdir(dir)).toEqual([batchId + ".json"]);
+    const gitPath = join(root, ".git");
+    await writeFile(gitPath, "gitdir: synthetic");
+    await expect(writeResilientResult(output, result)).rejects.toThrow();
+    expect(await readFile(output, "utf8")).toBe(original);
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});

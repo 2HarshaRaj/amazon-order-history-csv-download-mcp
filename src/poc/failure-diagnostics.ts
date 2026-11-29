@@ -499,7 +499,7 @@ function paise(money: MoneyFact): number | undefined {
 }
 
 /** Fail closed on suspicious titles; do not try to salvage arbitrary private text. */
-function productTitle(value: string): string | undefined {
+export function safeDiagnosticTitle(value: string): string | undefined {
   const result = diagnosticTitle.safeParse(value);
   return result.success ? result.data : undefined;
 }
@@ -533,7 +533,7 @@ function itemFacts(item: ItemFacts, lineIndex: number): ItemEvidence {
   return {
     lineIndex,
     asin: /^[A-Z0-9]{10}$/.test(item.asin ?? "") ? item.asin : undefined,
-    productName: productTitle(item.productName),
+    productName: safeDiagnosticTitle(item.productName),
     quantity:
       Number.isSafeInteger(item.quantity) && item.quantity > 0
         ? item.quantity
@@ -854,7 +854,7 @@ async function statEntry(path: string): Promise<Stats | undefined> {
   }
 }
 
-async function privateDirectory(directory: string): Promise<string> {
+export async function privateDirectory(directory: string): Promise<string> {
   const absolute = resolve(directory);
   // Refuse symlinks/reparse links and any directory nested within a Git checkout.
   let cursor = absolute;

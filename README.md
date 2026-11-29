@@ -879,6 +879,233 @@ background service. To delete evidence sooner, stop the exporter, open the
 `failure-<timestamp>-<UUID>.json` / `.json.tmp` files. Leave the sibling
 `browser-data` profile intact.
 
+### Opt-in resilient Amazon.in export (contract version 1, Issue #33)
+
+The existing `export:poc` command defaults to strict all-or-nothing JSON. The
+resilient producer uses a separate envelope and is designed for the dependent
+[PAL Issue #306](https://github.com/2HarshaRaj/personal-automation-library/issues/306).
+PAL must pin the reviewed version, bind the invocation, and validate the entire
+envelope before creating a legacy-shaped input from verified orders. This
+repository does not implement PAL state, retries, synchronization or manual
+resolution.
+
+#### Invocation and exits
+
+After building, call the CLI directly if the caller needs to capture only the
+producer's sanitized stderr. Use a fresh lowercase UUID v4 for each invocation
+and a unique output under a dedicated private directory.
+
+```powershell
+$batch = '01234567-89ab-4cde-8f01-234567890abc' # Fictional. Generate a fresh UUID v4 per attempt.
+$output = Join-Path $env:LOCALAPPDATA "amazon-orders\test-run\amazon-resilient-results\$batch.json"
+node.exe dist/poc/export-json.js --mode resilient --batch-id $batch --start-date 2026-09-02 --end-date 2026-09-03 --max-orders 50 --output $output
+```
+
+Each flag takes one value. Resilient arguments cannot repeat. Dates are inclusive,
+valid `YYYY-MM-DD` dates in one calendar year, with start on or before end.
+`--max-orders` defaults to 20 and accepts canonical integers from 1 to 50.
+`--output` must be an absolute path outside Git checkouts and end with
+`amazon-resilient-results/<batch-id>.json`. The named directory is made
+owner-only on Windows and Linux/macOS. Linked/reparse directories, unsafe
+existing file entries, and ACL/write errors fail closed. A sibling private
+temporary file is atomically renamed after all validation and browser shutdown.
+Use a new batch ID and verify the expected path is absent before spawning.
+A failed operation can leave an older destination intact, so an existing
+file alone grants no authorization to consume it.
+
+| Exit | Disposition and consumer behavior |
+| --- | --- |
+| `0` | `complete` envelope. Every selected order verified. A proven empty window is complete. |
+| `2` | `partial` envelope. Discovery is complete and one or more outcomes are explicitly order-local. All-unresolved is also partial and has zero verified orders. |
+| `1` | Fatal. No consumable envelope for this invocation. Authenticate manually if challenged. Keep pending records and any prior completeness checkpoint. |
+
+In resilient mode the process emits `AMAZON_RESILIENT_RESULT complete verified=N unresolved=N excluded=N`
+or the same line with `partial`. A fatal exit emits
+`AMAZON_RESILIENT_FATAL <reason>`, with an additional fixed manual sign-in
+message for authentication. These lines contain counts and fixed codes.
+Treat missing, conflicting, or unknown exit/status evidence as fatal.
+
+#### Discovery and historical retry
+
+Version 1 enumerates the selected Amazon.in year. It does not terminate at an
+old card or infer coverage from the number of successful orders. The year
+filter and the cursor must survive every list navigation. A single owned
+Next action must advance `page` by one or `startIndex` by ten, with ten observed
+records before any offset advance. The same cursor scheme must be used
+throughout. Enabled Next with a missing link, a skipped or repeated position,
+unsafe routes, contradictory page evidence and unresolved list facts fail
+globally. Each scanned card must have one current owning header with a unique
+ID and date in the selected year. Repeated identities, even agreeing ones,
+fail this stronger mode. The existing, independently proven service
+exclusions still apply. Wallet, flight and Alexa+ exclusions count in the
+envelope only when their dates are inside the requested window.
+
+There are three positive terminal proofs:
+
+- `DISABLED_NEXT` means one visible pagination control declares a disabled
+  terminal Next without another action.
+- `YEAR_COUNT` means a selected `#time-filter` and owned `.num-orders` English
+  year count agree exactly with every unique record observed and there is no
+  Next action.
+- `EMPTY_YEAR` means a proven zero count for the chosen year with no records
+  and no enabled Next action.
+
+Any displayed year count must remain consistent and reconcile with the final
+observed count, including service exclusions and out-of-window records.
+Traversal allows up to 20 pages and 100 observed cards per page. An enabled
+Next after page 20 is fatal. More than the requested selected ceiling is fatal.
+Exactly 50 selected records is always fatal, even with a proven end and even
+if few would verify. At a lower requested ceiling, exactly that many selected
+records can complete only after positive end proof.
+
+For a historical pending identity, request the original date as both start
+and end, then match the exact returned ID and date. Wider same-year chunks are
+supported when they fit the selected ceiling. Split windows at December 31
+and January 1 without skipping dates. Shorter same-year windows can reduce the
+selected count. A year that cannot be fully enumerated within the page bound
+remains unproven even with a one-day window. An absent or unresolved identity
+never resolves pending work automatically.
+
+#### Exact envelope shape
+
+All objects are strict. Reject unknown keys, versions, enums, non-finite
+amounts, misleading counts or incomplete partitions. The runtime validator
+is `src/poc/resilient-contract.ts`.
+
+| Field | Contract |
+| --- | --- |
+| `kind`, `schemaVersion` | Exactly `"amazon-in-resilient-export"` and `1`. |
+| `batchId`, `disposition` | The invocation UUID v4 and either `"complete"` or `"partial"`, matching exit. |
+| `window` | Exactly `{startDate, endDate}`, bound to the invocation. |
+| `coverage` | `{termination, pagesScanned, pageLimit, orderLimit, pages, declaredYearCount, observedCount, outsideWindowCount}`. `pageLimit` is 20 and `orderLimit` matches the invocation. `declaredYearCount` is an observed nonnegative integer or `null`. |
+| `coverage.pages[]` | Sequential `{page, records, cursor}`, beginning at page 1 with a null cursor. Later cursors are `{kind: "page" \| "startIndex", value: integer}`. Page cursors equal the page number. Offset cursors equal ten times the zero-based page position. `records` counts unique cards on that page. Zero records are allowed only for the single `EMPTY_YEAR` page. |
+| `selected[]` | Exactly `{orderId, orderDate}` for each in-window selected purchase, at most 49. IDs are canonical numeric Amazon IDs or UUIDs as read from Amazon. |
+| `exclusions[]` | Exactly `{orderId, orderDate, reason}`. Reasons are `WALLET_FUNDING`, `ALEXA_PLUS_UPGRADE`, and `FLIGHT_BOOKING`. The Alexa+ entry uses the recognized D01 identity and is limited to one. |
+| `outcomes[]` | Exactly one of `{orderId, orderDate, status: "verified", order}` or `{orderId, orderDate, status: "unresolved", scope: "order", reason}` per selected identity. |
+| `counts` | Exactly `{selected, verified, unresolved, excluded, walletFunding, alexaPlusUpgrade, flightBooking}` with nonnegative integer counts. |
+
+The selected and excluded identity sets must be disjoint and unique. Outcome
+IDs and dates must equal the selected set, with one outcome per ID. Verified
+nested IDs and dates must equal the outer outcome. The sum of page record
+counts equals `observedCount`, which equals selected plus excluded plus
+`outsideWindowCount`. `pagesScanned` equals the page array length. Excluded
+counts equal the corresponding reason counts. Verified plus unresolved
+equals selected. Disposition is `partial` exactly when unresolved is positive.
+
+A verified `order` is exactly the existing single Order JSON record. It has
+`orderId`, `orderDate`, `orderTotal`, `currency`, optional `status: "cancelled"`,
+`orderUrl`, `extractedAt`, `items`, and `adjustments`. Item and adjustment shapes
+are the existing shapes described above, with contiguous zero-based indexes
+and up to 100 items and 100 adjustments per order. An ASIN is empty or ten
+uppercase alphanumeric characters. Quantity is a positive safe integer.
+Currency is INR. Money is finite and representable in safe integer paise
+after rounding. The existing signed one-paise reconciliation tolerance and
+the two existing null-money rules remain in force. Resilient output strips
+non-identity routing parameters from validated order URLs. These use
+https://www.amazon.in with exactly one orderID parameter. The conventional
+path is /gp/your-account/order-details. The Now paths are
+/uff/your-account/order-details and /tez/browse/orderTracking. An item
+`extractionSource` is `order-detail`, `invoice-safe-fallback`,
+`cancelled-order-list`, `amazon-now-order-details`, or
+`amazon-now-verified-line-total-only`, subject to its existing shape rules.
+Adjustments use `order-detail-summary` or `amazon-now-bill-summary`.
+
+Version 1 positively corroborates the modern conventional purchased-item
+layout and each owned INR price. Legacy generic item/invoice fallbacks remain
+in strict mode. Unproven alternative normal item layouts fail globally in this
+version. The existing verified ordinary cancellation and Amazon Now monetary
+rules remain in force. Resilient unresolved outcomes never contain a partially
+assembled order, exception message, private route token, or inferred amount.
+The envelope contains private IDs and ordinary validated item facts and must
+remain owner-local. The only legacy-shaped document PAL may pass to its
+consumer is a projection with `metadata: {windowStart, windowEnd, pagesScanned}`
+and `orders` built from the verified nested records. The original envelope and
+the unresolved set stay outside that consumer.
+
+#### Reason codes
+
+| Scope | Reason | Condition |
+| --- | --- | --- |
+| Order | `HFC_VOUCHER_UNSUPPORTED` | Owned Google Play voucher and exact same-order HFC route reach the verified transaction-details presentation. Purchase facts remain unsupported. |
+| Order | `NOW_CANCELLATION_UNSUPPORTED` | Owned full cancellation reaches same-order Now tracking with a matching rendered identity and cancellation evidence. |
+| Order | `TOTAL_MISMATCH` | The existing per-order validator rejects reconciliation of returned, separately read facts. The same error from an extractor is fatal. |
+| Fatal | `ARGUMENT_INVALID` | Invalid CLI request, including version 1 cross-year requests or output binding. |
+| Fatal | `AUTHENTICATION_REQUIRED` | Sign-in, an access challenge, or rejected authentication. |
+| Fatal | `DISCOVERY_UNPROVEN` | Missing or conflicting list facts or incomplete/ambiguous enumeration. |
+| Fatal | `ORDER_CAP_REACHED`, `PAGE_CAP_REACHED` | The positive coverage conditions could not be met within their bounds. |
+| Fatal | `ROUTE_UNSAFE` | Unsafe origin or route, or contradicted order identity. |
+| Fatal | `SYSTEMIC_FAILURE` | Transport, browser, rate-limit, or unproven error scope. |
+| Fatal | `RESULT_INVALID` | The result or one of its proposed verified orders fails the publishable schema or accounting invariants. |
+| Fatal | `OUTPUT_FAILED` | Private output or atomic publication failed. |
+
+#### Synthetic complete empty example
+
+```json
+{
+  "kind": "amazon-in-resilient-export",
+  "schemaVersion": 1,
+  "batchId": "01234567-89ab-4cde-8f01-234567890abc",
+  "disposition": "complete",
+  "window": {"startDate": "2026-09-02", "endDate": "2026-09-03"},
+  "coverage": {
+    "termination": "EMPTY_YEAR", "pagesScanned": 1, "pageLimit": 20, "orderLimit": 50,
+    "pages": [{"page": 1, "records": 0, "cursor": null}],
+    "declaredYearCount": 0, "observedCount": 0, "outsideWindowCount": 0
+  },
+  "selected": [],
+  "exclusions": [],
+  "outcomes": [],
+  "counts": {"selected": 0, "verified": 0, "unresolved": 0, "excluded": 0, "walletFunding": 0, "alexaPlusUpgrade": 0, "flightBooking": 0}
+}
+```
+
+#### Synthetic partial example
+
+```json
+{
+  "kind": "amazon-in-resilient-export",
+  "schemaVersion": 1,
+  "batchId": "01234567-89ab-4cde-8f01-234567890abd",
+  "disposition": "partial",
+  "window": {"startDate": "2026-09-02", "endDate": "2026-09-03"},
+  "coverage": {
+    "termination": "DISABLED_NEXT", "pagesScanned": 2, "pageLimit": 20, "orderLimit": 50,
+    "pages": [{"page": 1, "records": 2, "cursor": null}, {"page": 2, "records": 2, "cursor": {"kind": "page", "value": 2}}],
+    "declaredYearCount": 4, "observedCount": 4, "outsideWindowCount": 1
+  },
+  "selected": [
+    {"orderId": "111-0000000-0000001", "orderDate": "2026-09-03"},
+    {"orderId": "111-0000000-0000002", "orderDate": "2026-09-03"}
+  ],
+  "exclusions": [
+    {"orderId": "111-0000000-0000003", "orderDate": "2026-09-02", "reason": "WALLET_FUNDING"}
+  ],
+  "outcomes": [
+    {
+      "orderId": "111-0000000-0000001", "orderDate": "2026-09-03", "status": "verified",
+      "order": {
+        "orderId": "111-0000000-0000001", "orderDate": "2026-09-03", "orderTotal": 10, "currency": "INR",
+        "orderUrl": "https://www.amazon.in/gp/your-account/order-details?orderID=111-0000000-0000001",
+        "extractedAt": "2026-09-04T00:00:00.000Z",
+        "items": [{"lineIndex": 0, "asin": "B000000001", "productName": "Invented item", "quantity": 1, "unitPrice": 10, "itemTotal": 10, "currency": "INR", "extractionSource": "order-detail"}],
+        "adjustments": []
+      }
+    },
+    {
+      "orderId": "111-0000000-0000002", "orderDate": "2026-09-03", "status": "unresolved",
+      "scope": "order", "reason": "HFC_VOUCHER_UNSUPPORTED"
+    }
+  ],
+  "counts": {"selected": 2, "verified": 1, "unresolved": 1, "excluded": 1, "walletFunding": 1, "alexaPlusUpgrade": 0, "flightBooking": 0}
+}
+```
+
+An all-unresolved partial has the same shape with `verified: 0` and one local
+outcome for every selected order. For example, an enabled Next after page 20
+returns exit `1` with `AMAZON_RESILIENT_FATAL PAGE_CAP_REACHED` and no new
+result. Synthetic browser validation establishes only the tested evidence
+shapes. Authenticated rollout and paired PAL deployment require separate approval.
+
 ## Supported Regions
 
 | Region         | Domain        | Currency |
