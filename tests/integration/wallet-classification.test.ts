@@ -29,6 +29,10 @@ const wallet = readFileSync(
   join(__dirname, "fixtures/order-card-wallet-confirmed.html"),
   "utf8",
 );
+const currentWallet = readFileSync(
+  join(__dirname, "fixtures/order-card-wallet-current.html"),
+  "utf8",
+);
 const detail = readFileSync(
   join(__dirname, "fixtures/order-detail-in-grand-total.html"),
   "utf8",
@@ -277,6 +281,193 @@ browserTests("verified wallet funding classification", () => {
     expect(events[0].orderIndex).toBeUndefined();
     expect(JSON.stringify(events)).not.toMatch(/111-|17\.00|Amazon Pay|\/dp\//);
   });
+
+  test("the current owned shipment action and wallet route exclude the card", async () => {
+    expect(await parse(currentWallet)).toEqual([]);
+    expect(requests).toEqual(["/your-orders/orders"]);
+  });
+
+  test.each([
+    ["stale heading", "</h3>", "</h3><h3 hidden>Amazon Pay Wallet</h3>"],
+    [
+      "historical status",
+      'class="delivery-box__secondary-text"',
+      'class="delivery-box__secondary-text" style="text-decoration:line-through"',
+    ],
+    [
+      "duplicate status",
+      "Money added</span>",
+      "Money added</span><span hidden>Money added</span>",
+    ],
+    [
+      "foreign action",
+      'class="a-button-inner"',
+      'class="a-button-inner order-card"',
+    ],
+    ["hidden action", 'id="current-action"', 'id="current-action" hidden'],
+    ["unrelated action label", "Return or replace items", "Buy again"],
+    [
+      "extra action",
+      "Return or replace items</a>",
+      "Return or replace items</a><button hidden>Buy again</button>",
+    ],
+    [
+      "purchased item evidence",
+      'id="current-funding">',
+      'id="current-funding"><div data-component="purchasedItems" hidden></div>',
+    ],
+    [
+      "additional quantity",
+      "Money added</span>",
+      "Money added</span><span hidden>Quantity: 1</span>",
+    ],
+    [
+      "additional price",
+      "Money added</span>",
+      "Money added</span><span>₹1.00</span>",
+    ],
+    [
+      "header price evidence",
+      "Total ₹17.00",
+      "Total ₹17.00 <span hidden>₹1.00</span>",
+    ],
+    [
+      "header quantity evidence",
+      "Total ₹17.00",
+      "Total ₹17.00 <span hidden>Qty: 1</span>",
+    ],
+    [
+      "payment widget",
+      'id="current-funding">',
+      'id="current-funding"><div data-component="paymentSummary" hidden></div>',
+    ],
+    ["unowned date", "order-header__header-list-item", "unrelated-date-item"],
+    [
+      "stale date label",
+      "<span>Order placed</span>",
+      "<span>Order placed</span><span hidden>Order placed</span>",
+    ],
+    [
+      "hidden date value",
+      "<span>1 October 2026</span>",
+      "<span hidden>1 October 2026</span>",
+    ],
+    ["missing identity label", "Order #", "Reference"],
+    [
+      "duplicate identity",
+      "<span>Order #</span>",
+      "<span>Order #</span><span hidden>111-2222222-4444444</span>",
+    ],
+    [
+      "return route for a different order",
+      "/spr/returns/cart?orderId=111-2222222-4444444",
+      "/spr/returns/cart?orderId=111-2222222-5555555",
+    ],
+    ["wrong return route", "/spr/returns/cart", "/spr/returns/other"],
+    [
+      "duplicate details identity",
+      "useCase=wallet_add_money",
+      "useCase=wallet_add_money&amp;orderId=111-2222222-4444444",
+    ],
+    [
+      "identity alias",
+      "useCase=wallet_add_money",
+      "useCase=wallet_add_money&amp;orderID=111-2222222-4444444",
+    ],
+    [
+      "unsupported detail origin",
+      "/pay/transaction-details",
+      "https://example.invalid/pay/transaction-details",
+    ],
+    [
+      "unsupported detail route",
+      "/pay/transaction-details",
+      "/your-orders/order-details",
+    ],
+    [
+      "unsupported detail ingress",
+      "WALLET_ORDER_HISTORY",
+      "BOSON_ORDER_HISTORY",
+    ],
+    ["unsupported detail use case", "wallet_add_money", "boson_flights"],
+    ["missing routing token", "idempotencyId=fictional-wallet-route&amp;", ""],
+    [
+      "missing details action owner",
+      "yohtmlc-order-level-connections",
+      "unrelated-connections",
+    ],
+    [
+      "hidden details action",
+      'href="/pay/transaction-details',
+      'hidden href="/pay/transaction-details',
+    ],
+    [
+      "unowned header link",
+      "</i></a></span>",
+      "</i></a></span><a href='/unrelated'>More</a>",
+    ],
+  ])("current wallet proof rejects %s", async (_name, before, after) => {
+    const fixture = currentWallet.replace(before, after);
+    expect(fixture).not.toBe(currentWallet);
+    await page.setContent(fixture);
+    const card = page.locator(selector).first();
+    expect(
+      await classifyWalletFundingCard(
+        card,
+        "Amazon Pay Wallet Money added",
+        walletId,
+        selector,
+        options.startDate,
+      ),
+    ).toBe("unverified");
+  });
+
+  test("current wallet date must agree with the selected list date", async () => {
+    await page.setContent(currentWallet);
+    const card = page.locator(selector).first();
+    expect(
+      await classifyWalletFundingCard(
+        card,
+        await card.innerText(),
+        walletId,
+        selector,
+        options.endDate,
+      ),
+    ).toBe("unverified");
+  });
+
+  test("a conflicting current wallet route on a later page preserves prior JSON", async () => {
+    html = currentWallet + next;
+    second =
+      currentWallet.replace(
+        "wallet_add_money",
+        "unsupported_wallet_operation",
+      ) + purchase();
+    jest.spyOn(chromium, "launchPersistentContext").mockResolvedValue(context);
+    const directory = await makeTestDirectory("wallet-current-atomic-");
+    const output = join(directory, "orders.json");
+    try {
+      await writeFile(output, "prior complete export");
+      await expect(
+        runExport({ ...options, output }, () => {}, {
+          list: listOrders,
+          extract: extractOrderItems,
+          write: validateAndWriteExport,
+          report: async () => {},
+          cleanup: async () => {},
+        }),
+      ).rejects.toMatchObject({
+        stage: "list",
+        reason: "LIST_DUPLICATE_CONFLICT",
+      });
+      expect(await readFile(output, "utf8")).toBe("prior complete export");
+      expect(await readdir(directory)).toEqual(["orders.json"]);
+      expect(requests.some((url) => url.includes(walletId))).toBe(false);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   test("two dp links or missing purchasedItems without the pair cannot exclude a purchase", async () => {
     expect(
       await parse(wallet.replace("Money added", "Delivered")),
@@ -330,30 +521,38 @@ browserTests("verified wallet funding classification", () => {
     },
     15000,
   );
-  test("funding-only pages advance pagination without losing merchandise indexes", async () => {
-    html = wallet + next;
-    second = wallet + purchase() + purchase(otherId);
-    jest.spyOn(chromium, "launchPersistentContext").mockResolvedValue(context);
-    const trace = new FailureDiagnostics();
-    const result = await listOrders(
-      options.startDate,
-      options.endDate,
-      2,
-      trace,
-    );
-    expect(result.pagesScanned).toBe(2);
-    expect(result.orders.map((order) => order.orderId)).toEqual([
-      purchaseId,
-      otherId,
-    ]);
-    const events = trace
-      .report(new Error())
-      .events.filter(
-        (event) => event.reason === "LIST_WALLET_FUNDING_EXCLUDED",
+  test.each([
+    ["legacy", wallet],
+    ["current", currentWallet],
+  ])(
+    "%s funding-only pages advance pagination without losing merchandise indexes",
+    async (_variant, funding) => {
+      html = funding + next;
+      second = funding + purchase() + purchase(otherId);
+      jest
+        .spyOn(chromium, "launchPersistentContext")
+        .mockResolvedValue(context);
+      const trace = new FailureDiagnostics();
+      const result = await listOrders(
+        options.startDate,
+        options.endDate,
+        2,
+        trace,
       );
-    expect(events).toHaveLength(1);
-    expect(events[0].count).toBe(1);
-  });
+      expect(result.pagesScanned).toBe(2);
+      expect(result.orders.map((order) => order.orderId)).toEqual([
+        purchaseId,
+        otherId,
+      ]);
+      const events = trace
+        .report(new Error())
+        .events.filter(
+          (event) => event.reason === "LIST_WALLET_FUNDING_EXCLUDED",
+        );
+      expect(events).toHaveLength(1);
+      expect(events[0].count).toBe(1);
+    },
+  );
   test("old funding-only pages cannot trigger the merchandise date cutoff", async () => {
     html = wallet.replace("1 October 2026", "30 September 2026") + next;
     second = purchase();
@@ -483,28 +682,37 @@ browserTests("verified wallet funding classification", () => {
       ),
     ).rejects.toMatchObject({ reason: "LIST_DUPLICATE_CONFLICT" });
   });
-  test("verified exclusion publishes purchases only, preserving original names and total source", async () => {
-    jest.spyOn(chromium, "launchPersistentContext").mockResolvedValue(context);
-    const directory = await makeTestDirectory("wallet-class-export-");
-    const output = join(directory, "orders.json");
-    try {
-      await runExport({ ...options, output }, () => {}, {
-        list: listOrders,
-        extract: extractOrderItems,
-        write: validateAndWriteExport,
-        report: async () => {},
-        cleanup: async () => {},
-      });
-      const document = JSON.parse(await readFile(output, "utf8"));
-      expect(document.orders).toHaveLength(1);
-      expect(document.orders[0].orderId).toBe(purchaseId);
-      expect(document.orders[0].items[0].lineIndex).toBe(0);
-      expect(document.orders[0].orderTotal).toBe(10);
-      expect(requests.some((url) => url.includes(walletId))).toBe(false);
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  });
+  test.each([
+    ["legacy", wallet],
+    ["current", currentWallet],
+  ])(
+    "%s verified exclusion publishes purchases only, preserving original names and total source",
+    async (_variant, funding) => {
+      html = funding + purchase();
+      jest
+        .spyOn(chromium, "launchPersistentContext")
+        .mockResolvedValue(context);
+      const directory = await makeTestDirectory("wallet-class-export-");
+      const output = join(directory, "orders.json");
+      try {
+        await runExport({ ...options, output }, () => {}, {
+          list: listOrders,
+          extract: extractOrderItems,
+          write: validateAndWriteExport,
+          report: async () => {},
+          cleanup: async () => {},
+        });
+        const document = JSON.parse(await readFile(output, "utf8"));
+        expect(document.orders).toHaveLength(1);
+        expect(document.orders[0].orderId).toBe(purchaseId);
+        expect(document.orders[0].items[0].lineIndex).toBe(0);
+        expect(document.orders[0].orderTotal).toBe(10);
+        expect(requests.some((url) => url.includes(walletId))).toBe(false);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    },
+  );
   test("excluded counts persist without funding identities or amounts", async () => {
     const trace = new FailureDiagnostics();
     await parse(wallet, trace);

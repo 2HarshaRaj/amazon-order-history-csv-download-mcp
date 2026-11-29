@@ -536,9 +536,29 @@ checked. One completely empty inactive actions scaffold may be accounted for onl
 in the verified right-column sibling of the funding block: an empty action list,
 empty collapsed pane, hidden toggle, one inert `javascript:void(0)` anchor and one
 exact `More options` prompt. The complete shape, same-card ownership and absence
-of extra content are required. Nonempty/active/misplaced widgets, arbitrary hidden
+of extra content are required. Widgets outside a verified structure, arbitrary hidden
 text and genuine merchandise remain uncertain. No broad column, class, amount,
 identifier or label-only exemption authorizes funding exclusion.
+
+**Current populated action list (Issue #31).** Two owner-local cards passed the
+existing wallet evidence checks and failed the empty-list predicate because
+their shipment action list contained one visible **Return or replace items**
+entry. This presentation requires the same card's current wallet heading and
+status, its matching wallet image/title pair, one labeled matching header ID
+and date, and exactly one owned **View order details** link in the header
+connections group. Its HTTPS Amazon.in route must be `/pay/transaction-details`,
+with the same order ID, the public routing values `WALLET_ORDER_HISTORY` and
+`wallet_add_money`, and one occurrence of each expected query field.
+
+Inside the existing sibling action column, the current shipment list must own
+one leaf button-link with the exact return label and an HTTPS Amazon.in
+`/spr/returns/cart` URL for the same order. The hidden toggle and empty pane must
+still match the original scaffold. The known same-order invoice popover can
+coexist in the header. Extra actions or merchandise evidence, missing, stale
+or conflicting card facts, and unsupported routes leave the card unverified.
+The classifier verifies the details and return routes directly from the list
+DOM without opening them. Offline regressions use invented fixtures; successful live
+export after the correction remains a separate validation step.
 
 Unknown or ambiguous records retain normal strict selection and extraction.
 Products mentioning Amazon Pay Wallet and genuine purchases paid with wallet

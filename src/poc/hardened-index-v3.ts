@@ -603,6 +603,7 @@ async function readCurrentOrderPage(
           text,
           orderId,
           ORDER_CARD_SELECTOR,
+          keyToIso(orderDateKey),
         )
       : "not-observed";
     const funding = wallet === "funding-only";
