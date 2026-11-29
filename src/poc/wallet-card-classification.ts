@@ -13,6 +13,7 @@ export async function classifyWalletFundingCard(
   cardText: string,
   orderId: string,
   cardSelector: string,
+  orderDate?: string,
 ): Promise<WalletCardClassification> {
   if (
     !cardText.includes("Amazon Pay Wallet") ||
@@ -20,9 +21,17 @@ export async function classifyWalletFundingCard(
   )
     return "not-observed";
   if (cardText.length > 50000) return "unavailable";
+  const dateText =
+    orderDate &&
+    new Date(orderDate + "T00:00:00Z").toLocaleDateString("en-GB", {
+      timeZone: "UTC",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    });
   try {
     const verified = await card.evaluate(
-      (root, { expected, ownerSelector }) => {
+      (root, { expected, ownerSelector, dateText }) => {
         const nodes = [root, ...Array.from(root.querySelectorAll("*"))];
         const view = root.ownerDocument.defaultView;
         if (!view || nodes.length > 1000) return -1;
@@ -126,25 +135,29 @@ export async function classifyWalletFundingCard(
           !links.every((el) => block.contains(el) && owned(el) && current(el))
         )
           return false;
-        const asin = (el: Element): string | undefined => {
+        const amazonUrl = (el: Element): URL | undefined => {
           try {
             const url = new URL(
               el.getAttribute("href") ?? "",
               root.ownerDocument.URL,
             );
             if (
-              url.protocol !== "https:" ||
-              !["www.amazon.in", "amazon.in"].includes(url.hostname) ||
-              url.port ||
-              url.username ||
-              url.password ||
-              url.hash
+              url.protocol === "https:" &&
+              ["www.amazon.in", "amazon.in"].includes(url.hostname) &&
+              !url.port &&
+              !url.username &&
+              !url.password &&
+              !url.hash
             )
-              return undefined;
-            return /^\/dp\/([A-Z0-9]{10})(?:\/|$)/.exec(url.pathname)?.[1];
+              return url;
           } catch {
-            return undefined;
+            // Malformed or unsupported links cannot establish proof.
           }
+          return undefined;
+        };
+        const asin = (el: Element): string | undefined => {
+          const url = amazonUrl(el);
+          return url && /^\/dp\/([A-Z0-9]{10})(?:\/|$)/.exec(url.pathname)?.[1];
         };
         const linkAsin = asin(links[0]);
         if (!linkAsin || asin(links[1]) !== linkAsin) return false;
@@ -272,8 +285,6 @@ export async function classifyWalletFundingCard(
             list.tagName !== "UL" ||
             !list.classList.contains("yo-collapsible-actions__list") ||
             list.getAttribute("role") !== "list" ||
-            list.children.length ||
-            raw(list) ||
             toggle.tagName !== "DIV" ||
             !toggle.classList.contains("yo-collapsible-actions__toggle") ||
             view.getComputedStyle(toggle).display !== "none" ||
@@ -318,6 +329,212 @@ export async function classifyWalletFundingCard(
             )
           )
             return false;
+
+          if (list.children.length || raw(list)) {
+            // Both observed funding cards use the same, single shipment action.
+            // The button is incidental and needs independent wallet-route proof.
+            const oneChild = (
+              parent: Element,
+              selector: string,
+            ): Element | undefined => {
+              const child = parent.children[0];
+              return parent.children.length === 1 &&
+                noDirectText(parent) &&
+                child.matches(selector) &&
+                owned(child) &&
+                current(child)
+                ? child
+                : undefined;
+            };
+            const entry = oneChild(list, "li");
+            const button = entry && oneChild(entry, "span.a-button");
+            const inner = button && oneChild(button, "span.a-button-inner");
+            const action =
+              inner && oneChild(inner, 'a.a-button-text[role="button"]');
+            const route = (
+              link: Element,
+              pathname: string,
+              keys: string[],
+            ): URLSearchParams | undefined => {
+              const url = amazonUrl(link);
+              if (!url || url.pathname !== pathname) return undefined;
+              const query = url.searchParams;
+              if (
+                query.get("orderId") === expected &&
+                [...query.keys()].length === keys.length &&
+                keys.every(
+                  (key) =>
+                    query.getAll(key).length === 1 &&
+                    /^[\x21-\x7e]{1,512}$/.test(query.get(key) ?? ""),
+                )
+              )
+                return query;
+              return undefined;
+            };
+            if (
+              !action ||
+              !list.matches("ul.yohtmlc-shipment-level-connections") ||
+              !current(list) ||
+              action.children.length ||
+              raw(action) !== "Return or replace items" ||
+              !route(action, "/spr/returns/cart", ["orderId", "ref"]) ||
+              root.querySelector(ownerSelector) ||
+              root.querySelector(
+                '[data-component="paymentSummary"], [data-component="viewPaymentPlanSummaryWidget"], [role="dialog"]',
+              ) ||
+              imageLink.children.length !== 1 ||
+              imageLink.children[0] !== images[0] ||
+              images[0].getAttribute("alt") !== "Amazon Pay Wallet" ||
+              titleLink.children.length ||
+              !titleLink.parentElement?.matches(".yohtmlc-product-title")
+            )
+              return false;
+
+            const single = (selector: string): Element | undefined => {
+              const found = root.querySelectorAll(selector);
+              return found.length === 1 && owned(found[0]) && current(found[0])
+                ? found[0]
+                : undefined;
+            };
+            const primary = single(".delivery-box__primary-text");
+            if (
+              !primary ||
+              oneChild(heading, "span.delivery-box__primary-text") !==
+                primary ||
+              raw(primary) !== "Amazon Pay Wallet" ||
+              !heading.parentElement?.matches(
+                ".yohtmlc-shipment-status-primaryText",
+              ) ||
+              single(".delivery-box__secondary-text") !== status ||
+              !status.parentElement?.matches(
+                ".yohtmlc-shipment-status-secondaryText",
+              )
+            )
+              return false;
+
+            const header = single(headers);
+            const identity = single(".yohtmlc-order-id");
+            const [idLabel, idValue] = Array.from(identity?.children ?? []);
+            const allText = outsideText(root);
+            const headerText = header ? outsideText(header) : "";
+            const placed = nodes.filter(
+              (el) => !el.children.length && raw(el) === "Order placed",
+            );
+            const dateLabel = placed[0];
+            const dateGroup = dateLabel?.closest(
+              "li.order-header__header-list-item",
+            );
+            const [labelRow, dateRow] = Array.from(dateGroup?.children ?? []);
+            const date = dateRow && oneChild(dateRow, "span");
+            if (
+              !header ||
+              header.contains(block) ||
+              !identity ||
+              !header.contains(identity) ||
+              !noDirectText(identity) ||
+              identity.children.length !== 2 ||
+              ![idLabel, idValue].every(
+                (el) =>
+                  el.matches("span") &&
+                  !el.children.length &&
+                  owned(el) &&
+                  current(el),
+              ) ||
+              raw(idLabel) !== "Order #" ||
+              raw(idValue) !== expected ||
+              /\b(?:qty|quantity|unit price|item total|line total)\b/i.test(
+                headerText,
+              ) ||
+              (headerText.match(/₹|\bINR\b/gi)?.length ?? 0) > 1 ||
+              allText.match(/\bOrder\s+#/gi)?.length !== 1 ||
+              allText.match(/\bOrder placed\b/gi)?.length !== 1 ||
+              placed.length !== 1 ||
+              !dateGroup ||
+              !header.contains(dateGroup) ||
+              dateGroup.children.length !== 2 ||
+              !noDirectText(dateGroup) ||
+              !labelRow.matches("div.a-row") ||
+              !dateRow.matches("div.a-row") ||
+              oneChild(labelRow, "span") !== dateLabel ||
+              !date ||
+              date.children.length ||
+              !dateText ||
+              raw(date).replace(/^0(?=\d )/, "") !== dateText
+            )
+              return false;
+
+            const detailsLinks = nodes.filter(
+              (el) => el.matches("a") && raw(el) === "View order details",
+            );
+            const details = detailsLinks[0];
+            const connections = single("li.yohtmlc-order-level-connections");
+            if (
+              detailsLinks.length !== 1 ||
+              !connections ||
+              !header.contains(connections) ||
+              details.parentElement !== connections ||
+              details.children.length ||
+              !current(details)
+            )
+              return false;
+            const walletRoute = route(details, "/pay/transaction-details", [
+              "ingress",
+              "useCase",
+              "orderId",
+              "marketplaceId",
+              "orderDetails",
+              "idempotencyId",
+              "ref",
+            ]);
+            if (
+              walletRoute?.get("ingress") !== "WALLET_ORDER_HISTORY" ||
+              walletRoute.get("useCase") !== "wallet_add_money"
+            )
+              return false;
+
+            // The invoice popover is the only other observed header link.
+            const invoiceLinks = Array.from(
+              header.querySelectorAll("a"),
+            ).filter((link) => link !== details);
+            const invoice = invoiceLinks[0];
+            if (
+              invoiceLinks.length > 1 ||
+              (invoice &&
+                (!connections.contains(invoice) ||
+                  !owned(invoice) ||
+                  !current(invoice) ||
+                  raw(invoice) !== "Invoice" ||
+                  !route(invoice, "/your-orders/invoice/popover", [
+                    "orderId",
+                    "relatedRequestId",
+                    "ref_",
+                  ])))
+            )
+              return false;
+            const recognizedLinks = new Set([
+              imageLink,
+              titleLink,
+              action,
+              anchor,
+              details,
+              invoice,
+            ]);
+            if (
+              nodes.some(
+                (el) =>
+                  (el.matches("a") && !recognizedLinks.has(el)) ||
+                  (el !== action &&
+                    el.matches(
+                      'button, input, select, textarea, form, [role="button"], [formaction]',
+                    )) ||
+                  (el !== anchor &&
+                    Array.from(el.attributes).some((attribute) =>
+                      /^on/i.test(attribute.name),
+                    )),
+              )
+            )
+              return false;
+          }
           omitted.add(widget);
         }
         if (
@@ -335,7 +552,7 @@ export async function classifyWalletFundingCard(
           return false;
         return true;
       },
-      { expected: orderId, ownerSelector: cardSelector },
+      { expected: orderId, ownerSelector: cardSelector, dateText },
       { timeout: 1500 },
     );
     return verified === true
