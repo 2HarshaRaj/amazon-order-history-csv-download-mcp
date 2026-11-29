@@ -166,9 +166,11 @@ browserTests("verified flight booking list exclusion", () => {
     "completed flights retain inclusive date accounting for start %s",
     async (start) => {
       html = completed;
-      const r = await listed(1, start, "2026-10-30");
+      const trace = new FailureDiagnostics();
+      const r = await listed(1, start, "2026-10-30", trace);
       expect(r.audit.flightBookingsExcluded).toBe(start > "2026-10-02" ? 0 : 1);
       expect(r.orders).toEqual([]);
+      expect(trace.report(new Error()).order).toBeUndefined();
     },
   );
   test.each([

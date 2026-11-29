@@ -519,6 +519,7 @@ async function readCurrentOrderPage(
             "LIST_FLIGHT_BOOKING_EXCLUDED",
             [...cardKinds.values()].filter(kind => kind.flight === "excluded").length,
           );
+        diagnostics?.listCandidate();
         continue;
       }
       if (previousFlight?.flight)
@@ -585,6 +586,7 @@ async function readCurrentOrderPage(
           digital: "outside-window",
           date: orderDateKey,
         });
+      diagnostics?.listCandidate();
       continue;
     }
     const candidateIndex =
@@ -639,6 +641,7 @@ async function readCurrentOrderPage(
           [...cardKinds.values()].filter((kind) => kind.funding).length,
         );
       }
+      diagnostics?.listCandidate();
       continue;
     }
 

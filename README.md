@@ -635,7 +635,8 @@ identity leaves `order` absent. `LIST_FLIGHT_UNVERIFIED` therefore no longer
 attributes a rejected booking to the previous purchase. Candidate attribution
 does not add a selected order or change merchandise JSON/Sheets. The report
 validator accepts this index-free candidate shape; console/notification text
-continues to contain fixed stage/reason codes only.
+continues to contain fixed stage/reason codes only. Successful service exclusions
+clear candidate attribution, retaining their existing count-only diagnostic audit.
 
 Regression fixtures are entirely fictional. Offline tests cover both supported
 statuses, hidden/secondary/stale/contradictory evidence, status changes on
