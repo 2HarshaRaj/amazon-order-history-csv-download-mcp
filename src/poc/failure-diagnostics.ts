@@ -249,7 +249,7 @@ export interface FailureReport {
     adjustments: number;
   };
   selectedOrders: SummaryEvidence[];
-  order?: SummaryEvidence & { orderIndex: number };
+  order?: SummaryEvidence & { orderIndex?: number };
   lineIndex?: number;
   adjustmentIndex?: number;
   items: ItemEvidence[];
@@ -386,7 +386,7 @@ const failureReportSchema: z.ZodType<FailureReport> = z
       .strict(),
     selectedOrders: z.array(summaryEvidenceSchema).max(50),
     order: summaryEvidenceSchema
-      .extend({ orderIndex: orderIndexSchema })
+      .extend({ orderIndex: orderIndexSchema.optional() })
       .strict()
       .optional(),
     lineIndex: countSchema.optional(),
@@ -593,7 +593,7 @@ export class FailureDiagnostics {
   private events: DiagnosticEvent[] = [];
   private timings: StageTiming[] = [];
   private selected: ReturnType<typeof summaryFacts>[] = [];
-  private order?: ReturnType<typeof summaryFacts> & { orderIndex: number };
+  private order?: ReturnType<typeof summaryFacts> & { orderIndex?: number };
   private items: ReturnType<typeof itemFacts>[] = [];
   private adjustments: ReturnType<typeof adjustmentFacts>[] = [];
   private extractionSource?: string;
@@ -683,7 +683,17 @@ export class FailureDiagnostics {
   }
   select(summary: SummaryFacts, orderIndex: number): void {
     this.order = { ...summaryFacts(summary), orderIndex };
+    this.resetOrderEvidence();
     this.captureItems(summary.cancelledItems ?? []);
+  }
+  /** Owner-local candidate attribution only; never grants a merchandise index. */
+  listCandidate(summary?: Pick<SummaryFacts, "orderId" | "orderDate">): void {
+    this.order = summary ? summaryFacts(summary) : undefined;
+    this.stageOrderIndex = undefined;
+    this.resetOrderEvidence();
+  }
+  private resetOrderEvidence(): void {
+    this.captureItems([]);
     this.captureAdjustments([]);
     this.extractionSource = undefined;
     this.orderTotalSource = undefined;

@@ -7,6 +7,7 @@ import {
   DiagnosticError,
   FailureDiagnostics,
   writeFailureReport,
+  safeFailureMessage,
 } from "../../../src/poc/failure-diagnostics";
 
 describe("flight proof boundary and private audit events", () => {
@@ -48,6 +49,14 @@ describe("flight proof boundary and private audit events", () => {
     {},
     { kind: "verified" },
     { kind: "verified", routingKey: 1 },
+    { kind: "verified", routingKey: "x" },
+    { kind: "verified", routingKey: "x", status: "Booking pending" },
+    {
+      kind: "verified",
+      routingKey: "x",
+      status: "Trip completed",
+      itinerary: "PRIVATE",
+    },
     { kind: "verified", routingKey: "x", itinerary: "PRIVATE" },
     { kind: "none", routingKey: "x" },
   ])("malformed proof %j fails closed", async (value) => {
@@ -78,6 +87,42 @@ describe("flight proof boundary and private audit events", () => {
       count: 1,
     });
     expect(e.orderIndex).toBeUndefined();
+  });
+  test("candidate attribution resets prior merchandise evidence without selecting an exclusion", () => {
+    const trace = new FailureDiagnostics();
+    trace.select(
+      {
+        orderId: "111-2222222-3333333",
+        orderDate: "2026-10-02",
+        orderTotal: { amount: 10, currency: "INR" },
+      },
+      49,
+    );
+    trace.captureItems([
+      { asin: "B000000015", productName: "Fictional product", quantity: 1 },
+    ]);
+    trace.item(3);
+    trace.adjustment(2);
+    trace.provenance("order-detail");
+    trace.listCandidate({ orderId: id, orderDate: "2026-09-02" });
+    trace.listAudit("LIST_ORDER_UNRESOLVED", 1);
+    const report = trace.report(
+      new DiagnosticError("list", "LIST_FLIGHT_UNVERIFIED", "Fictional"),
+    );
+    expect(report.order).toEqual({
+      orderId: id,
+      orderDate: "2026-09-02",
+      currency: "INR",
+    });
+    expect(report.selectedOrders).toEqual([]);
+    expect(report.items).toEqual([]);
+    expect(report.lineIndex).toBeUndefined();
+    expect(report.adjustmentIndex).toBeUndefined();
+    expect(report.extractionSource).toBeUndefined();
+    expect(report.events[0].orderIndex).toBeUndefined();
+    expect(safeFailureMessage(report)).not.toContain(id);
+    trace.listCandidate();
+    expect(trace.report(new Error()).order).toBeUndefined();
   });
   test("strict persisted diagnostics accept the categorical event without booking facts", async () => {
     const trace = new FailureDiagnostics();

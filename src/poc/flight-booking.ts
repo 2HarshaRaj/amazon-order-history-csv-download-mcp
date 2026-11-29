@@ -5,6 +5,8 @@ import { DiagnosticError } from "./failure-diagnostics";
 
 // Public service catalogue identity observed independently of any owner booking.
 export const FLIGHT_SERVICE_ASIN = "B07KZ5RJ29";
+const flightStatusSchema = z.enum(["Booking successful", "Trip completed"]);
+export type FlightBookingStatus = z.infer<typeof flightStatusSchema>;
 
 function reject(): never {
   throw new DiagnosticError(
@@ -20,7 +22,7 @@ export async function verifyFlightBookingCard(
   orderId: string,
   orderDate: string,
   cardSelector: string,
-): Promise<{ routingKey: string } | undefined> {
+): Promise<{ routingKey: string; status: FlightBookingStatus } | undefined> {
   let observed: unknown;
   try {
     observed = await card.evaluate(
@@ -248,20 +250,22 @@ export async function verifyFlightBookingCard(
           return invalid;
         const delivery = single(".delivery-box"),
           item = single(".item-box.yo-enhanced-items");
-        const status = single(
-          ".yohtmlc-shipment-status-primaryText .delivery-box__primary-text",
-        );
+        const status = single(".delivery-box__primary-text");
+        const primary = single(".yohtmlc-shipment-status-primaryText");
+        const state = status && norm(status);
         const title = single(".yohtmlc-product-title a[href]"),
           image = single(".product-image img");
         if (
           !delivery ||
           !item ||
           !status ||
+          !primary ||
+          !primary.contains(status) ||
           !title ||
           !image ||
           !delivery.contains(item) ||
           !delivery.contains(status) ||
-          norm(status) !== "Booking successful" ||
+          !["Booking successful", "Trip completed"].includes(state ?? "") ||
           !item.contains(title) ||
           !item.contains(image) ||
           !norm(title) ||
@@ -272,9 +276,7 @@ export async function verifyFlightBookingCard(
           root.querySelectorAll(".item-box").length !== 1 ||
           norm(title.closest(".yohtmlc-product-title") ?? title) !==
             norm(title) ||
-          norm(
-            status.closest(".yohtmlc-shipment-status-primaryText") ?? status,
-          ) !== "Booking successful" ||
+          norm(primary) !== state ||
           root.querySelector(
             "input,button,select,textarea,[data-component=purchasedItems],[data-component=quantity],.od-item-view-qty",
           )
@@ -289,9 +291,9 @@ export async function verifyFlightBookingCard(
           ),
         );
         const nonSuccessState =
-          "(?:cancelled|canceled|pending|failed|unsuccessful|declined|rejected|expired|in\\s+progress|on\\s+hold|not\\s+(?:successful|confirmed))";
+          "(?:cancelled|canceled|pending|failed|unsuccessful|declined|rejected|expired|unknown|changed|awaiting|incomplete|in\\s+progress|on\\s+hold|not\\s+(?:successful|confirmed|completed))";
         const contradictoryBooking = new RegExp(
-          "\\b(?:flight(?:\\s+booking)?|booking)(?:\\s+status)?\\s*:?\\s*(?:(?:is|was|has\\s+been)\\s+)?" +
+          "\\b(?:flight(?:\\s+booking)?|booking|trip)(?:\\s+status)?\\s*:?\\s*(?:(?:is|was|has\\s+been)\\s+)?" +
             nonSuccessState +
             "\\b",
           "i",
@@ -300,6 +302,10 @@ export async function verifyFlightBookingCard(
           "^" + nonSuccessState + "[.!]?$",
           "i",
         );
+        // Only the unique primary pair may declare either accepted state. Extra
+        // copies (even hidden or identical) are not independent current proof.
+        const additionalState =
+          /\b(?:Booking successful|Trip completed)\b|\b(?:booking|trip|flight)\s+status\b/i;
         for (const field of statusFields) {
           if (
             field.closest(ownerSelector) !== root ||
@@ -319,7 +325,10 @@ export async function verifyFlightBookingCard(
             .trim();
           if (
             contradictoryBooking.test(declaration) ||
-            contradictoryBareState.test(declaration)
+            contradictoryBareState.test(declaration) ||
+            (field !== primary &&
+              field !== status &&
+              additionalState.test(declaration))
           )
             return invalid;
         }
@@ -392,9 +401,9 @@ export async function verifyFlightBookingCard(
           )
         )
           return invalid;
-        // Only an opaque route discriminator crosses this boundary, in memory, for
-        // duplicate consistency. Never return service title/alt, itinerary or totals.
-        return { kind: "verified", routingKey };
+        // Only an opaque route discriminator and the allowlisted status cross this
+        // boundary in memory for consistency. Never return title/alt, itinerary or totals.
+        return { kind: "verified", routingKey, status: state };
       },
       {
         expected: orderId,
@@ -418,9 +427,10 @@ export async function verifyFlightBookingCard(
     .object({
       kind: z.literal("verified"),
       routingKey: z.string().min(1).max(512),
+      status: flightStatusSchema,
     })
     .strict()
     .safeParse(observed);
   if (!proof.success) reject();
-  return { routingKey: proof.data.routingKey };
+  return { routingKey: proof.data.routingKey, status: proof.data.status };
 }
