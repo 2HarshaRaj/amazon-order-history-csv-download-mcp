@@ -18,6 +18,8 @@ import {
 import {
   DiagnosticError,
   FailureDiagnostics,
+  safeFailureMessage,
+  writeFailureReport,
 } from "../../src/poc/failure-diagnostics";
 import { runExport, validateAndWriteExport } from "../../src/poc/export-json";
 
@@ -34,6 +36,7 @@ const fixture = (name: string): string =>
     .replaceAll("SERVICE_ASIN", ALEXA_UPGRADE.asin)
     .replaceAll("SERVICE_SELLER", ALEXA_UPGRADE.sellerId);
 const flight = fixture("flight-booking-card.html");
+const completed = flight.replace("Booking successful", "Trip completed");
 const merchandise = (name = "Fictional merchandise", id = purchaseId): string =>
   `<section class="order-card"><div class="order-header">Order placed 2 October 2026<div>Total ₹10.00</div><span>${id}</span></div><a href="/dp/B000000015">${name}</a></section>`;
 const nowCard = merchandise("Fictional groceries", nowId).replace(
@@ -131,6 +134,188 @@ browserTests("verified flight booking list exclusion", () => {
     expect(r.orders[1].nowDetailUrl).toContain(
       "/uff/your-account/order-details?orderId=" + nowId,
     );
+  });
+  test.each(["Booking successful", "Trip completed"])(
+    "an independently owned %s primary status permits exclusion",
+    async (status) => {
+      html = flight.replace("Booking successful", status) + merchandise();
+      expect((await listed()).audit.flightBookingsExcluded).toBe(1);
+    },
+  );
+  test("historical completed flights before merchandise and Now do not count or stop pagination", async () => {
+    const historical = completed.replace("2 October 2026", "2 September 2026");
+    html = historical + next;
+    page2 = historical + merchandise() + nowCard;
+    const trace = new FailureDiagnostics();
+    const r = await listed(2, undefined, undefined, trace);
+    expect(r.pagesScanned).toBe(2);
+    expect(r.audit.flightBookingsExcluded).toBe(0);
+    expect(r.orders.map((o) => o.orderId)).toEqual([purchaseId, nowId]);
+    expect(r.orders[1].nowDetailUrl).toContain(
+      "/uff/your-account/order-details",
+    );
+    expect(
+      trace
+        .report(new Error())
+        .events.some(
+          (event) => event.reason === "LIST_FLIGHT_BOOKING_EXCLUDED",
+        ),
+    ).toBe(false);
+  });
+  test.each(["2026-10-01", "2026-10-02", "2026-10-03"])(
+    "completed flights retain inclusive date accounting for start %s",
+    async (start) => {
+      html = completed;
+      const r = await listed(1, start, "2026-10-30");
+      expect(r.audit.flightBookingsExcluded).toBe(start > "2026-10-02" ? 0 : 1);
+      expect(r.orders).toEqual([]);
+    },
+  );
+  test.each([
+    [
+      "missing primary",
+      "document.querySelector('.yohtmlc-shipment-status-primaryText').remove()",
+    ],
+    [
+      "secondary only",
+      "document.querySelector('.yohtmlc-shipment-status-primaryText').remove();document.querySelector('.delivery-box__secondary-text').textContent='Trip completed'",
+    ],
+    [
+      "hidden primary",
+      "document.querySelector('.delivery-box__primary-text').hidden=true",
+    ],
+    [
+      "stale primary",
+      "document.querySelector('.delivery-box__primary-text').style.textDecoration='line-through'",
+    ],
+    [
+      "pending primary",
+      "document.querySelector('.delivery-box__primary-text').textContent='Booking pending'",
+    ],
+    [
+      "cancelled primary",
+      "document.querySelector('.delivery-box__primary-text').textContent='Trip cancelled'",
+    ],
+    [
+      "unknown primary",
+      "document.querySelector('.delivery-box__primary-text').textContent='Trip awaiting confirmation'",
+    ],
+    [
+      "secondary conflict",
+      "document.querySelector('.delivery-box__secondary-text').textContent='Booking successful'",
+    ],
+    [
+      "secondary unknown state",
+      "document.querySelector('.delivery-box__secondary-text').textContent='Trip status: unknown'",
+    ],
+    [
+      "secondary awaiting state",
+      "document.querySelector('.delivery-box__secondary-text').textContent='Booking awaiting confirmation'",
+    ],
+    [
+      "duplicate secondary state",
+      "document.querySelector('.delivery-box__secondary-text').textContent='Trip completed'",
+    ],
+    [
+      "hidden conflicting state",
+      "document.querySelector('.delivery-box__secondary-text').insertAdjacentHTML('beforeend','<span hidden>Trip cancelled</span>')",
+    ],
+    [
+      "hidden accepted state",
+      "document.querySelector('.delivery-box__secondary-text').insertAdjacentHTML('beforeend','<span hidden>Booking successful</span>')",
+    ],
+    [
+      "empty extra primary role",
+      "document.querySelector('.delivery-box').insertAdjacentHTML('beforeend','<div class=yohtmlc-shipment-status-primaryText></div>')",
+    ],
+    [
+      "extra unknown primary text role",
+      "document.querySelector('.delivery-box').insertAdjacentHTML('beforeend','<span class=delivery-box__primary-text>Changed layout</span>')",
+    ],
+  ])(
+    "completed booking rejects %s even outside the window",
+    async (_name, code) => {
+      html =
+        (
+          completed +
+          "<script>" +
+          code +
+          ";document.currentScript.remove()</script>"
+        ).replace("2 October 2026", "2 September 2026") + merchandise();
+      await expect(listed()).rejects.toMatchObject({
+        reason: "LIST_FLIGHT_UNVERIFIED",
+      });
+    },
+  );
+  test("accepted status changing during header revalidation still fails", async () => {
+    html = completed + merchandise();
+    const original = totals.extractHeaderOrderTotal;
+    let changed = false;
+    jest
+      .spyOn(totals, "extractHeaderOrderTotal")
+      .mockImplementation(async (card) => {
+        const result = await original(card);
+        if (!changed) {
+          changed = true;
+          await card.locator(".delivery-box__primary-text").evaluate((el) => {
+            el.textContent = "Booking successful";
+          });
+        }
+        return result;
+      });
+    await expect(listed()).rejects.toMatchObject({
+      reason: "LIST_FLIGHT_UNVERIFIED",
+    });
+  });
+  test("a duplicate completed booking cannot change to another accepted status", async () => {
+    html = completed + next;
+    page2 = flight + merchandise();
+    await expect(listed()).rejects.toMatchObject({
+      reason: "LIST_DUPLICATE_CONFLICT",
+    });
+  });
+  test("list failure reports the current candidate without inheriting merchandise facts or index", async () => {
+    html =
+      merchandise() + completed.replace("Trip completed", "Booking pending");
+    const trace = new FailureDiagnostics();
+    const error = await listed(1, undefined, undefined, trace).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({ reason: "LIST_FLIGHT_UNVERIFIED" });
+    const report = trace.report(error);
+    expect(report.order).toEqual({
+      orderId: flightId,
+      orderDate: "2026-10-02",
+      currency: "INR",
+    });
+    expect(report.counts.selectedOrders).toBe(0);
+    expect(report.items).toEqual([]);
+    expect(report.adjustments).toEqual([]);
+    expect(safeFailureMessage(report)).not.toMatch(/111-|Trip|route-token/);
+    const dir = await makeTestDirectory("flight-candidate-diagnostic-");
+    try {
+      await writeFailureReport(report, dir);
+      const files = await readdir(dir);
+      expect(files).toHaveLength(1);
+      const persisted = JSON.parse(await readFile(join(dir, files[0]), "utf8"));
+      expect(persisted.order).toEqual(report.order);
+      expect(JSON.stringify(persisted)).not.toMatch(
+        /Trip completed|route-token|Invented service/,
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  test("missing candidate identity clears the previously selected merchandise attribution", async () => {
+    html =
+      merchandise() +
+      mutate("document.querySelector('.yohtmlc-order-id').remove()");
+    const trace = new FailureDiagnostics();
+    const error = await listed(1, undefined, undefined, trace).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toMatchObject({ reason: "LIST_FACTS_MISSING" });
+    expect(trace.report(error).order).toBeUndefined();
   });
   test.each([
     "Flight travel adapter",
@@ -657,7 +842,8 @@ browserTests("verified flight booking list exclusion", () => {
     });
   });
   test("unverified flight evidence preserves prior output and never reaches extraction", async () => {
-    html = flight.replace("boson_flights", "other_service") + merchandise();
+    html =
+      merchandise() + completed.replace("Trip completed", "Booking pending");
     const dir = await makeTestDirectory("unverified-flight-"),
       output = join(dir, "output.json");
     await writeFile(output, "previous complete fictional export");
@@ -731,7 +917,10 @@ browserTests("verified flight booking list exclusion", () => {
     }
   });
   test("offline export contains only merchandise with the unchanged JSON contract", async () => {
-    html = flight + merchandise() + nowCard;
+    html =
+      completed.replace("2 October 2026", "2 September 2026") +
+      merchandise() +
+      nowCard;
     const dir = await makeTestDirectory("flight-export-"),
       output = join(dir, "output.json");
     try {

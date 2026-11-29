@@ -566,7 +566,7 @@ without exception messages. No raw labels, DOM snapshots, balances, IDs, amounts
 paths or URLs are added by wallet events; existing private report handling is
 unchanged.
 
-### Verified flight booking exclusions (Issue #26)
+### Verified flight booking exclusions (Issues #26, #29)
 
 Owner-local investigation confirmed that the conventional merchandise details URL
 for a flight booking redirects with HTTP 302 to Amazon Pay's
@@ -579,8 +579,9 @@ order ID, price, travel keyword or absent item markup never authorizes a skip.
 structure before merchandise selection. The current top-level card must own one
 exact labeled identity and one matching valid date in a unique visible header.
 It must contain the public flight-service catalogue image/title pair, one matching
-non-empty description and image alt, a unique current `Booking successful`
-status, and one owned rebooking action on the exact HTTPS Amazon.in `/flights/`
+non-empty description and image alt, a unique current `Booking successful` or
+`Trip completed` primary status, and one owned rebooking action on the exact
+HTTPS Amazon.in `/flights/`
 route. The description is compared only inside the browser; no itinerary,
 passenger, ticket, payment or service-title facts are returned or exported.
 
@@ -597,24 +598,52 @@ candidate evidence raises `LIST_FLIGHT_UNVERIFIED` and stops publication.
 Primary and secondary booking-status roles must independently belong to the same
 card and delivery box, outside the header and product region. A separately owned
 non-success declaration (such as `Booking cancelled` or `Booking pending`)
-rejects proof even when the primary still says `Booking successful`. Hidden,
+rejects proof even when the primary still says `Booking successful` or
+`Trip completed`. Either accepted state must come from the unique visible
+primary wrapper and its owned text role; secondary-only proof, extra primary
+roles and additional accepted-state declarations (even identical copies) fail.
+Unknown explicit secondary booking/trip/flight status declarations also fail. Hidden,
 accessibility-hidden or historical contradictory declarations are conservative
 blockers, not discarded evidence. Status matching does not inspect itinerary or
 product descriptions; ordinary secondary confirmation and travel wording remain
-valid. The existing second read also checks status consistency again.
+valid. The second read checks the exact verified status as well as route and
+header facts; switching between the two accepted statuses during that read or
+across duplicate cards is a conflict.
 
 Other booking states, services and changed layouts remain unsupported.
 
 Verified bookings consume no merchandise slot or order/line index. Pagination
 duplicates are revalidated against classification, date, header total and opaque
 route consistency and counted once; contradictions fail. Outside-window cards
-are date-accounted without incrementing exclusions. In-window/newer excluded-only
+are fully verified and date-accounted without incrementing exclusions. This
+includes historical `Trip completed` bookings older than the rolling merchandise
+window: they cannot trigger the merchandise cutoff or hide current regular/Now
+orders later on the page or subsequent pages. Unverified historical candidates
+still stop publication; age alone never authorizes a skip. In-window/newer excluded-only
 pages continue pagination. As with existing service exclusions, booking dates do
 not trigger the merchandise date cutoff; that boundary remains driven by listed
 merchandise. The order and page ceilings remain unchanged. Internal
 `flightBookingsExcluded` and count-only `LIST_FLIGHT_BOOKING_EXCLUDED` events do
 not enter merchandise JSON. Wallet funding, Alexa+, normal/Now merchandise,
 cancellation, reconciliation and atomic publication retain their contracts.
+
+Before classifying each list card, diagnostics clear the previous merchandise
+selection context. Once its candidate ID/date parse and validate, the private
+failure report's `order` identifies that candidate using only ID/date/currency,
+without a merchandise `orderIndex`, total or service facts. Missing candidate
+identity leaves `order` absent. `LIST_FLIGHT_UNVERIFIED` therefore no longer
+attributes a rejected booking to the previous purchase. Candidate attribution
+does not add a selected order or change merchandise JSON/Sheets. The report
+validator accepts this index-free candidate shape; console/notification text
+continues to contain fixed stage/reason codes only.
+
+Regression fixtures are entirely fictional. Offline tests cover both supported
+statuses, hidden/secondary/stale/contradictory evidence, status changes on
+revalidation and pagination duplicates, historical bookings before regular/Now
+merchandise, date boundaries, diagnostic persistence and atomic no-output on
+failure. These tests do not establish compatibility with a live Amazon.in card
+or validate the owner's scheduled rolling-window run; those checks are unperformed
+and need separate authorization.
 
 Recovery requires a separate reviewed change when the verified structure changes;
 do not widen a selector or turn a failed detail read into exclusion. This source

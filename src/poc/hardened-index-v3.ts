@@ -20,7 +20,7 @@ import { recordWalletCardDiagnostic } from "./wallet-card-diagnostics";
 import { classifyWalletFundingCard } from "./wallet-card-classification";
 import { listedOrderId } from "./order-identifiers";
 import { verifyDigitalUpgrade } from "./digital-upgrade";
-import { verifyFlightBookingCard } from "./flight-booking";
+import { FlightBookingStatus, verifyFlightBookingCard } from "./flight-booking";
 
 const REGION = "in";
 const DOMAIN = "amazon.in";
@@ -356,6 +356,7 @@ type ListedCardKind = {
   digital?: "excluded" | "outside-window";
   flight?: "excluded" | "outside-window";
   flightRoute?: string;
+  flightStatus?: FlightBookingStatus;
   date: number;
   amount?: number;
 };
@@ -425,6 +426,7 @@ async function readCurrentOrderPage(
   for (let i = 0; i < count; i++) {
     const card = cards.nth(i);
     if (!(await card.isVisible())) continue;
+    diagnostics?.listCandidate();
     const text = await card.innerText({ timeout: 1500 }).catch(() => "");
     const nested = await card.evaluate(
       (root, selector) => Boolean(root.parentElement?.closest(selector)),
@@ -474,6 +476,7 @@ async function readCurrentOrderPage(
       unresolved();
     }
     dates.push(orderDateKey);
+    diagnostics?.listCandidate({ orderId, orderDate: keyToIso(orderDateKey) });
     const previousFlight = cardKinds.get(orderId);
     let flight: Awaited<ReturnType<typeof verifyFlightBookingCard>>;
     try {
@@ -488,6 +491,7 @@ async function readCurrentOrderPage(
         const freshTotal = await extractHeaderOrderTotal(card);
         if (!total || !freshTotal || !refreshed ||
             refreshed.routingKey !== flight.routingKey ||
+            refreshed.status !== flight.status ||
             total.currency !== freshTotal.currency ||
             Math.round(total.amount * 100) !== Math.round(freshTotal.amount * 100))
           throw new DiagnosticError(
@@ -498,6 +502,7 @@ async function readCurrentOrderPage(
         if (known.has(orderId) || (previousFlight &&
             (!previousFlight.flight || previousFlight.date !== orderDateKey ||
              previousFlight.amount !== amount ||
+             previousFlight.flightStatus !== flight.status ||
              previousFlight.flightRoute !== flight.routingKey)))
           throw new DiagnosticError(
             "list", "LIST_DUPLICATE_CONFLICT", "Flight booking cards conflict.",
@@ -506,7 +511,8 @@ async function readCurrentOrderPage(
           (orderDateKey >= selection.startKey && orderDateKey <= selection.endKey);
         cardKinds.set(orderId, {
           funding: false, flight: inWindow ? "excluded" : "outside-window",
-          flightRoute: flight.routingKey, date: orderDateKey, amount,
+          flightRoute: flight.routingKey, flightStatus: flight.status,
+          date: orderDateKey, amount,
         });
         if (!previousFlight && inWindow)
           diagnostics?.listAudit(
