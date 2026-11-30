@@ -10,6 +10,7 @@ import {
 } from "../../src/poc/export-json";
 import { FLIGHT_SERVICE_ASIN } from "../../src/poc/flight-booking";
 import { ALEXA_UPGRADE } from "../../src/poc/digital-upgrade";
+import * as discovery from "../../src/poc/resilient-discovery";
 import * as discoveryProof from "../../src/poc/resilient-proof";
 import {
   closeBrowser,
@@ -87,6 +88,10 @@ const recentPager = (page: number, nextCursor?: number): string =>
       nextCursor +
       '">Next</a></li>') +
   "</ul>";
+const inertFallback =
+  '<noscript><span data-ref="' +
+  id(99) +
+  '">Synthetic fallback</span></noscript>';
 const hfcPath = (n: number): string =>
   "/pay/transaction-details?orderId=" +
   id(n) +
@@ -314,7 +319,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     expect(JSON.stringify(result)).not.toContain("idempotencyId");
   }, 25000);
 
-  test("last30 walks the full filter before selecting exact dates and keeps proven exclusions", async () => {
+  test("last30 walks both pages with inert fallback text before selecting exact dates", async () => {
     jest
       .spyOn(discoveryProof, "currentAmazonDate")
       .mockReturnValue(recentWindow.endDate);
@@ -323,12 +328,18 @@ testBrowser("resilient producer with offline Chromium", () => {
       const cursor = url.searchParams.get("page");
       return cursor === "1"
         ? {
-            html: recentCount(4) + wallet(4, 7) + card(3, 20) + recentPager(2),
+            html:
+              recentCount(4) +
+              inertFallback +
+              wallet(4, 7) +
+              card(3, 20) +
+              recentPager(2),
           }
         : {
             html:
               '<script>history.replaceState(null, "", "?timeFilter=last30&page=0")</script>' +
               recentCount(4) +
+              inertFallback +
               card(1, 7) +
               card(2, 6) +
               recentPager(1, 1),
@@ -375,30 +386,223 @@ testBrowser("resilient producer with offline Chromium", () => {
     expect(testRun.write).toHaveBeenCalledTimes(1);
   }, 20000);
 
+  const oneOrderPage = recentCount(1) + card(1, 7) + recentPager(1);
+
+  test("last30 completes a one-order result with an owned singular count and disabled Next", async () => {
+    jest
+      .spyOn(discoveryProof, "currentAmazonDate")
+      .mockReturnValue(recentWindow.endDate);
+    respond = (url) =>
+      isList(url) ? { html: oneOrderPage } : conventional(url);
+    const testRun = run(recentWindow);
+    const result = await testRun.promise;
+    expect(result).toMatchObject({
+      schemaVersion: 2,
+      disposition: "complete",
+      coverage: {
+        filter: "last30",
+        termination: "DISABLED_NEXT",
+        declaredCount: 1,
+        observedCount: 1,
+      },
+      selected: [{ orderId: id(1), orderDate: "2026-09-07" }],
+      outcomes: [{ status: "verified" }],
+    });
+    expect(requests.filter(isList)).toHaveLength(1);
+    expect(testRun.write).toHaveBeenCalledTimes(1);
+  });
+
   test.each([
+    [
+      "visible outside-card placement text",
+      oneOrderPage + "<p>Order placed</p>",
+    ],
+    [
+      "hidden outside-card identity text",
+      oneOrderPage + "<p hidden>" + id(99) + "</p>",
+    ],
+    [
+      "order text in the inert fallback parent",
+      oneOrderPage + "<div>" + inertFallback + id(99) + "</div>",
+    ],
+    [
+      "explicit unowned card marker",
+      oneOrderPage + '<div data-component="orderCard"></div>',
+    ],
+    [
+      "explicit marker on inert noscript",
+      oneOrderPage +
+        inertFallback.replace(
+          "<noscript>",
+          '<noscript data-component="orderCard">',
+        ),
+    ],
+    [
+      "explicit marker on the singular count",
+      oneOrderPage.replace("<span>", '<span data-component="orderCard">'),
+    ],
+    [
+      "explicit marker inside the singular count",
+      oneOrderPage.replace(
+        "1 order placed in",
+        '1 order placed in<i data-component="orderCard"></i>',
+      ),
+    ],
+    ["hidden singular count", oneOrderPage.replace("<span>", "<span hidden>")],
+    [
+      "duplicate owned singular counts",
+      oneOrderPage.replace("</span>", "</span><span>1 order placed in</span>"),
+    ],
+    [
+      "extra hidden singular count",
+      oneOrderPage + "<p hidden>1 order placed in</p>",
+    ],
+    ["extra unowned singular count", oneOrderPage + "<p>1 order placed in</p>"],
+    [
+      "malformed singular count",
+      oneOrderPage.replace("1 order placed in", "01 order placed in"),
+    ],
+    [
+      "singular count with the wrong number",
+      oneOrderPage.replace("1 order placed in", "2 order placed in"),
+    ],
+    [
+      "extra identity text in the count",
+      oneOrderPage.replace("1 order placed in", "1 order placed in " + id(99)),
+    ],
+    [
+      "extra hidden order text inside the count",
+      oneOrderPage.replace(
+        "1 order placed in",
+        "1 order placed in<i hidden>Order placed</i>",
+      ),
+    ],
+  ])("rejects %s in the page evaluator", async (_label, html) => {
+    const page = await context.newPage();
+    const read = () =>
+      discovery.readPageEvidence(page, "last30", 1, ".order-card");
+    await page.setContent(oneOrderPage);
+    await expect(read()).resolves.toMatchObject({
+      declaredCount: 1,
+      disabledNext: true,
+    });
+    await page.setContent(html);
+    await expect(read()).rejects.toMatchObject({
+      reason: "DISCOVERY_UNPROVEN",
+    });
+  });
+
+  test("rejects visible noscript text when display contents removes the element box", async () => {
+    const page = await context.newPage();
+    const outsideId = id(99);
+    await page.setContent(
+      oneOrderPage + "<noscript>" + outsideId + "</noscript>",
+    );
+    const read = () =>
+      discovery.readPageEvidence(page, "last30", 1, ".order-card");
+    await expect(read()).resolves.toMatchObject({
+      declaredCount: 1,
+      disabledNext: true,
+    });
+
+    await page.addStyleTag({
+      content: "noscript { display: contents !important }",
+    });
+    const evidence = await page
+      .locator("noscript")
+      .evaluate((node, identity) => {
+        const text = node.firstChild;
+        if (!text) throw new Error("Synthetic fallback is missing its text");
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        return {
+          scriptingEnabled: window.matchMedia("(scripting: enabled)").matches,
+          textOnly:
+            node.childNodes.length === 1 && text.nodeType === Node.TEXT_NODE,
+          display: getComputedStyle(node).display,
+          elementRects: node.getClientRects().length,
+          textRects: range.getClientRects().length,
+          textInBody: document.body.innerText.includes(identity),
+        };
+      }, outsideId);
+    expect(evidence).toMatchObject({
+      scriptingEnabled: true,
+      textOnly: true,
+      display: "contents",
+      elementRects: 0,
+      textInBody: true,
+    });
+    expect(evidence.textRects).toBeGreaterThan(0);
+    await expect(read()).rejects.toMatchObject({
+      reason: "DISCOVERY_UNPROVEN",
+    });
+  });
+
+  test("a noscript with element children retains its outside-card text checks", async () => {
+    const page = await context.newPage();
+    await page.setContent(oneOrderPage + inertFallback);
+    const read = () =>
+      discovery.readPageEvidence(page, "last30", 1, ".order-card");
+    await expect(read()).resolves.toMatchObject({ declaredCount: 1 });
+    await page.locator("noscript").evaluate((node) => {
+      node.appendChild(document.createElement("span"));
+    });
+    await expect(read()).rejects.toMatchObject({
+      reason: "DISCOVERY_UNPROVEN",
+    });
+  });
+
+  test("a hidden text-only noscript still counts as outside-card evidence when scripting is disabled", async () => {
+    const scriptsDisabled = await browser.newContext({
+      offline: true,
+      javaScriptEnabled: false,
+      serviceWorkers: "block",
+    });
+    try {
+      const page = await scriptsDisabled.newPage();
+      const read = () =>
+        discovery.readPageEvidence(page, "last30", 1, ".order-card");
+      await page.setContent(oneOrderPage);
+      await expect(read()).resolves.toMatchObject({ declaredCount: 1 });
+      await page.setContent(
+        oneOrderPage + "<noscript hidden>" + id(99) + "</noscript>",
+      );
+      await expect(read()).rejects.toMatchObject({
+        reason: "DISCOVERY_UNPROVEN",
+      });
+    } finally {
+      await scriptsDisabled.close();
+    }
+  });
+
+  test.each<[string, string, "card" | "page" | "accounting" | "cursor"]>([
     [
       "missing native filter",
       recentCount(1).replace("time-filter", "unrelated") +
         card(1, 7) +
         recentPager(1),
+      "page",
     ],
     [
       "mismatched filter selection",
       recentCount(1).replace('value="last30"', 'value="year-2026"') +
         card(1, 7) +
         recentPager(1),
+      "page",
     ],
     [
       "mislabeled last30 option",
       recentCount(1).replace("Last 30 days", "Past 3 months") +
         card(1, 7) +
         recentPager(1),
+      "page",
     ],
     [
       "missing count",
       recentCount(1).replace("1 order placed in", "Orders placed in") +
         card(1, 7) +
         recentPager(1),
+      "accounting",
     ],
     [
       "unowned count",
@@ -406,46 +610,75 @@ testBrowser("resilient producer with offline Chromium", () => {
         "<p>1 order placed in</p>" +
         card(1, 7) +
         recentPager(1),
+      "page",
     ],
-    ["unreconciled count", recentCount(2) + card(1, 7) + recentPager(1)],
+    [
+      "unreconciled count",
+      recentCount(2) + card(1, 7) + recentPager(1),
+      "accounting",
+    ],
     [
       "equal count without explicit terminal pager",
       recentCount(1) + card(1, 7),
+      "accounting",
     ],
-    ["zero count without explicit terminal pager", recentCount(0)],
+    [
+      "zero count without explicit terminal pager",
+      recentCount(0),
+      "accounting",
+    ],
     [
       "terminal with a visible higher page",
       recentCount(1) +
         card(1, 7) +
         recentPager(1).replace("</ul>", "<li>2</li></ul>"),
+      "accounting",
     ],
     [
       "contradictory selected page",
       recentCount(1) + card(1, 7) + recentPager(2),
+      "page",
     ],
-    ["missing selected page", recentCount(1) + card(1, 7) + end],
+    ["missing selected page", recentCount(1) + card(1, 7) + end, "page"],
+    [
+      "disabled Next with an active link",
+      oneOrderPage.replace(
+        "Next",
+        '<a href="?timeFilter=last30&amp;page=1">Next</a>',
+      ),
+      "page",
+    ],
     [
       "Next switches the URL filter",
       recentCount(2) +
         card(1, 7) +
         recentPager(1, 1).replace("timeFilter=last30", "timeFilter=year-2026"),
+      "cursor",
     ],
     [
       "Next uses an unverified offset",
       recentCount(2) +
         card(1, 7) +
         recentPager(1, 1).replace("page=1", "startIndex=10"),
+      "cursor",
     ],
-    ["Next skips a page", recentCount(2) + card(1, 7) + recentPager(1, 2)],
+    [
+      "Next skips a page",
+      recentCount(2) + card(1, 7) + recentPager(1, 2),
+      "cursor",
+    ],
     [
       "charge date without a purchase date",
       recentCount(1) +
         card(1, 7).replace("Order placed", "Subscription charged on") +
         recentPager(1),
+      "card",
     ],
   ])(
     "refuses recent discovery with %s",
-    async (_scenario, html) => {
+    async (_scenario, html, expectedStep) => {
+      const read = jest.spyOn(discovery, "readPageEvidence");
+      const advance = jest.spyOn(discovery, "advanceList");
       jest
         .spyOn(discoveryProof, "currentAmazonDate")
         .mockReturnValue(recentWindow.endDate);
@@ -457,23 +690,54 @@ testBrowser("resilient producer with offline Chromium", () => {
       expect(testRun.write).not.toHaveBeenCalled();
       expect(requests.filter(isList)).toHaveLength(1);
       expect(requests.some(isDetails)).toBe(false);
+      expect(advance).toHaveBeenCalledTimes(expectedStep === "cursor" ? 1 : 0);
+      expect(read).toHaveBeenCalledTimes(expectedStep === "card" ? 0 : 1);
+      if (expectedStep === "page")
+        await expect(read.mock.results[0].value).rejects.toMatchObject({
+          reason: "DISCOVERY_UNPROVEN",
+        });
+      if (expectedStep === "accounting" || expectedStep === "cursor")
+        await expect(read.mock.results[0].value).resolves.toBeDefined();
     },
     12000,
   );
 
   test.each([
-    ["repeat cursor", recentCount(3) + card(2, 8) + recentPager(2, 1)],
-    ["repeat identity", recentCount(3) + card(1, 7) + recentPager(2, 2)],
+    [
+      "repeat cursor",
+      recentCount(3) + card(2, 8) + recentPager(2, 1),
+      3,
+      "accepted",
+      2,
+    ],
+    [
+      "repeat identity",
+      recentCount(3) + card(1, 7) + recentPager(2, 2),
+      3,
+      "not-read",
+      1,
+    ],
     [
       "changed selector",
       recentCount(2).replace('value="last30"', 'value="year-2026"') +
         card(2, 8) +
         recentPager(2),
+      2,
+      "rejected",
+      1,
     ],
-    ["changed count", recentCount(2) + card(2, 8) + recentPager(2)],
+    [
+      "changed count",
+      recentCount(3) + card(2, 8) + recentPager(2),
+      2,
+      "accepted",
+      1,
+    ],
   ])(
     "refuses recent discovery after a valid first page with %s",
-    async (_scenario, html) => {
+    async (_scenario, html, firstCount, secondPageEvidence, advances) => {
+      const read = jest.spyOn(discovery, "readPageEvidence");
+      const advance = jest.spyOn(discovery, "advanceList");
       jest
         .spyOn(discoveryProof, "currentAmazonDate")
         .mockReturnValue(recentWindow.endDate);
@@ -481,7 +745,7 @@ testBrowser("resilient producer with offline Chromium", () => {
         url.searchParams.has("page")
           ? { html }
           : {
-              html: recentCount(3) + card(1, 7) + recentPager(1, 1),
+              html: recentCount(firstCount) + card(1, 7) + recentPager(1, 1),
             };
       const testRun = run(recentWindow);
       await expect(testRun.promise).rejects.toMatchObject({
@@ -490,6 +754,17 @@ testBrowser("resilient producer with offline Chromium", () => {
       expect(testRun.write).not.toHaveBeenCalled();
       expect(requests.filter(isList)).toHaveLength(2);
       expect(requests.some(isDetails)).toBe(false);
+      expect(advance).toHaveBeenCalledTimes(advances);
+      expect(read).toHaveBeenCalledTimes(
+        secondPageEvidence === "not-read" ? 1 : 2,
+      );
+      await expect(read.mock.results[0].value).resolves.toBeDefined();
+      if (secondPageEvidence === "accepted")
+        await expect(read.mock.results[1].value).resolves.toBeDefined();
+      if (secondPageEvidence === "rejected")
+        await expect(read.mock.results[1].value).rejects.toMatchObject({
+          reason: "DISCOVERY_UNPROVEN",
+        });
     },
     12000,
   );

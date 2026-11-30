@@ -103,23 +103,7 @@ export async function readPageEvidence(
       const text = (el: Element): string =>
         (el.textContent ?? "").replace(/\s+/g, " ").trim();
       const nodes = Array.from(document.body.querySelectorAll("*"));
-      if (
-        nodes.length > 20000 ||
-        nodes.some(
-          (el) =>
-            !el.closest(cardSelector) &&
-            !el.closest("script,style,template") &&
-            (el.matches('[data-component="orderCard"]') ||
-              Array.from(el.childNodes).some(
-                (n) =>
-                  n.nodeType === 3 &&
-                  /\b(?:Order placed|Order\s*#)\b|\b(?:[A-Z0-9]{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/i.test(
-                    n.textContent ?? "",
-                  ),
-              )),
-        )
-      )
-        return null;
+      if (nodes.length > 20000) return null;
       const roots = nodes.filter(
         (el) =>
           el.matches(cardSelector) && !el.parentElement?.closest(cardSelector),
@@ -186,16 +170,67 @@ export async function readPageEvidence(
             countPattern.test(text(el)) &&
             !Array.from(el.children).some((child) => text(child) === text(el))),
       );
+      const countElement = counts[0];
       let declaredCount: number | null = null;
-      if (counts.length) {
+      if (countElement) {
         const match =
           counts.length === 1 &&
-          ownedCount(counts[0]) &&
-          current(counts[0]) &&
-          countPattern.exec(text(counts[0]));
+          ownedCount(countElement) &&
+          current(countElement) &&
+          countPattern.exec(text(countElement));
         if (!match) return null;
         declaredCount = Number(match[1]);
       }
+
+      // A singular count can resemble placement text. Exempt only the
+      // exact element that just passed the selected-filter count proof.
+      const singularCount =
+        countElement &&
+        declaredCount === 1 &&
+        /^1 order placed in$/i.test(text(countElement))
+          ? countElement
+          : undefined;
+      // A non-rendered noscript in a script-disabled document can still
+      // contain active fallback markup. Require positive scripting evidence
+      // and the parsed, text-only HTML form before ignoring its raw text.
+      const scriptingEnabled =
+        document.contentType === "text/html" &&
+        window.matchMedia("(scripting: enabled)").matches;
+      const inertNoscript = (el: Element): boolean => {
+        const child = el.firstChild;
+        if (
+          !scriptingEnabled ||
+          el.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
+          el.localName !== "noscript" ||
+          el.childNodes.length !== 1 ||
+          child?.nodeType !== Node.TEXT_NODE ||
+          el.getClientRects().length !== 0
+        )
+          return false;
+        // display: contents can render text without creating an element box.
+        const range = document.createRange();
+        range.selectNodeContents(child);
+        return range.getClientRects().length === 0;
+      };
+      if (
+        nodes.some(
+          (el) =>
+            !el.closest(cardSelector) &&
+            !el.closest("script,style,template") &&
+            (el.matches('[data-component="orderCard"]') ||
+              (el !== singularCount &&
+                !inertNoscript(el) &&
+                Array.from(el.childNodes).some(
+                  (n) =>
+                    n.nodeType === Node.TEXT_NODE &&
+                    /\b(?:Order placed|Order\s*#)\b|\b(?:[A-Z0-9]{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\b/i.test(
+                      n.textContent ?? "",
+                    ),
+                ))),
+        )
+      )
+        return null;
+
       const pagers = Array.from(document.querySelectorAll(".a-pagination"));
       if (pagers.length === 0)
         return {
