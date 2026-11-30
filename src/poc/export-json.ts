@@ -15,12 +15,17 @@ import {
 import {
   AuthenticationRequiredError,
   closeBrowser,
+  closeResilientBrowser,
   extractOrderItems,
+  extractResilientOrder,
   listOrders,
+  listOrdersWithCoverage,
   parseInputDate,
 } from "./hardened-index-v3";
 import { validateNowUrl } from "./amazon-now";
 import { NOW_LINE_TOTAL_ONLY } from "./now-line-total";
+import { BATCH_ID, isBoundOutput, RESILIENT_KIND, RESILIENT_VERSION, resultCounts, type ResilientOutcome, type ResilientResult, validateResilientResult, validateVerifiedOrder, writeResilientResult } from "./resilient-contract";
+import { currentAmazonDate, ResilientExportError, UnresolvedOrderError } from "./resilient-proof";
 
 const MAX_ORDERS = 50;
 const DEFAULT_MAX_ORDERS = 20;
@@ -119,17 +124,19 @@ function optionValue(argv: string[], name: string): string | undefined {
 export function parseCliOptions(
   argv: string[],
   repositoryRoot = process.cwd(),
-): CliOptions {
+): CliOptions | ResilientCliOptions {
   const known = new Set([
     "--start-date",
     "--end-date",
     "--max-orders",
     "--output",
+    "--mode",
+    "--batch-id",
   ]);
   for (let index = 0; index < argv.length; index += 2) {
     if (!known.has(argv[index]))
       throw new CliOptionsError(
-        "Unknown argument. Use --start-date, --end-date, --max-orders, and --output.",
+        "Unknown argument. Use --start-date, --end-date, --max-orders, --output, --mode, and --batch-id.",
       );
   }
 
@@ -167,6 +174,19 @@ export function parseCliOptions(
   }
 
   const output = validateOutputPath(outputArg, repositoryRoot);
+  const flags = argv.filter((_value, index) => index % 2 === 0);
+  const mode = optionValue(argv, "--mode");
+  const batchId = optionValue(argv, "--batch-id");
+  if (mode === "resilient") {
+    if (new Set(flags).size !== flags.length || !batchId || !BATCH_ID.test(batchId) ||
+        !isBoundOutput(output, batchId) || startDate.slice(0, 4) !== endDate.slice(0, 4) ||
+        (maxText !== undefined && maxText !== String(maxOrders)))
+      throw new CliOptionsError("Invalid resilient batch arguments. See the resilient contract in README.");
+    return { startDate, endDate, maxOrders, output, mode, batchId };
+  }
+  if ((mode !== undefined && mode !== "strict") || batchId !== undefined ||
+      flags.filter(flag => flag === "--mode").length > 1)
+    throw new CliOptionsError("Invalid export mode or batch argument.");
   return { startDate, endDate, maxOrders, output };
 }
 
@@ -544,11 +564,105 @@ export async function runExportWithBrowserLifecycle(
   }
 }
 
-async function main(): Promise<void> {
-  let options: CliOptions;
+export interface ResilientCliOptions extends CliOptions {
+  mode: "resilient";
+  batchId: string;
+}
+
+interface ResilientDependencies {
+  discover: typeof listOrdersWithCoverage;
+  extract: typeof extractResilientOrder;
+  close: typeof closeBrowser;
+  write: typeof writeResilientResult;
+}
+
+/** No consumable file exists until discovery, every terminal outcome, contract
+ * validation and browser shutdown have all succeeded. */
+export async function runResilientExport(
+  options: ResilientCliOptions,
+  dependencies: ResilientDependencies = {
+    discover: listOrdersWithCoverage, extract: extractResilientOrder,
+    close: closeResilientBrowser, write: writeResilientResult,
+  },
+): Promise<ResilientResult> {
+  let closing = false;
+  let phase: "discovery" | "order" | "result" | "output" = "discovery";
   try {
-    options = parseCliOptions(process.argv.slice(2));
+    const discoveryDate = currentAmazonDate();
+    const { orders, exclusions, coverage } = await dependencies.discover(
+      options.startDate, options.endDate, options.maxOrders, new FailureDiagnostics(), discoveryDate,
+    );
+    phase = "order";
+    const selected = orders.map(({ orderId, orderDate }) => ({ orderId, orderDate }));
+    const outcomes: ResilientOutcome[] = [];
+    for (const [index, summary] of orders.entries()) {
+      const identity = selected[index];
+      const trace = new FailureDiagnostics();
+      trace.select(summary, index);
+      let detail: ExtractedItems;
+      try {
+        detail = await dependencies.extract(summary, trace);
+      } catch (error) {
+        if (!(error instanceof UnresolvedOrderError)) throw error;
+        outcomes.push({ ...identity, status: "unresolved", scope: "order", reason: error.reason });
+        continue;
+      }
+      let order: JsonOrder;
+      try {
+        order = createExportDocument(options, coverage.pagesScanned,
+          [{ summary, detail }], new Date().toISOString(), trace).orders[0];
+      } catch (error) {
+        // This reason is local only from validation of a returned complete
+        // detail. The same code from an extraction adapter is not authority.
+        if (!(error instanceof DiagnosticError) || error.stage !== "reconciliation" ||
+            error.reason !== "TOTAL_MISMATCH" || error.category !== "validation") throw error;
+        outcomes.push({ ...identity, status: "unresolved", scope: "order", reason: "TOTAL_MISMATCH" });
+        continue;
+      }
+      outcomes.push({ ...identity, status: "verified",
+        order: validateVerifiedOrder(order) });
+    }
+    phase = "result";
+    const counts = resultCounts(outcomes, exclusions);
+    const result = validateResilientResult({
+      kind: RESILIENT_KIND, schemaVersion: RESILIENT_VERSION, batchId: options.batchId,
+      disposition: counts.unresolved ? "partial" : "complete",
+      window: { startDate: options.startDate, endDate: options.endDate },
+      coverage, selected, exclusions, outcomes, counts,
+    }, { ...options, discoveryDate });
+    closing = true;
+    await dependencies.close();
+    phase = "output";
+    await dependencies.write(options.output, result);
+    return result;
   } catch (error) {
+    const authentication = error instanceof AuthenticationRequiredError ||
+      error instanceof ResilientExportError && error.reason === "AUTHENTICATION_REQUIRED";
+    if (!closing && !authentication) await dependencies.close().catch(() => {});
+    if (authentication) throw new ResilientExportError("AUTHENTICATION_REQUIRED");
+    if (phase === "output") throw new ResilientExportError("OUTPUT_FAILED");
+    if (error instanceof ResilientExportError) throw error;
+    if (error instanceof DiagnosticError) {
+      if (error.reason === "DETAIL_ORDER_MISMATCH")
+        throw new ResilientExportError("ROUTE_UNSAFE");
+      if (phase === "discovery" && error.stage === "list" && error.category === "validation")
+        throw new ResilientExportError("DISCOVERY_UNPROVEN");
+    }
+    throw new ResilientExportError(phase === "result" && !closing ? "RESULT_INVALID" : "SYSTEMIC_FAILURE");
+  }
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  let options: CliOptions | ResilientCliOptions;
+  try {
+    options = parseCliOptions(args);
+  } catch (error) {
+    if (args.includes("--mode") || args.includes("--batch-id")) {
+      console.error("AMAZON_RESILIENT_FATAL ARGUMENT_INVALID");
+      process.exitCode = 1;
+      return;
+    }
     console.error(
       error instanceof CliOptionsError
         ? error.message
@@ -558,6 +672,21 @@ async function main(): Promise<void> {
     return;
   }
 
+  if ("mode" in options) {
+    try {
+      const result = await runResilientExport(options);
+      console.error("AMAZON_RESILIENT_RESULT " + result.disposition +
+        " verified=" + result.counts.verified + " unresolved=" + result.counts.unresolved +
+        " excluded=" + result.counts.excluded);
+      process.exitCode = result.disposition === "partial" ? 2 : 0;
+    } catch (error) {
+      const reason = error instanceof ResilientExportError ? error.reason : "SYSTEMIC_FAILURE";
+      console.error("AMAZON_RESILIENT_FATAL " + reason);
+      if (reason === "AUTHENTICATION_REQUIRED") console.error(AUTH_REQUIRED_MESSAGE);
+      process.exitCode = 1;
+    }
+    return;
+  }
   try {
     await runExportWithBrowserLifecycle(options);
   } catch (error) {

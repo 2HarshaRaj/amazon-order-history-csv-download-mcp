@@ -16,6 +16,9 @@ import { OrderHeader } from "../core/types/order";
 import { DiagnosticError, FailureDiagnostics } from "./failure-diagnostics";
 import { extractDetailOrderTotal, extractHeaderOrderTotal } from "./order-total";
 import { discoverNowLink, extractNowOrder } from "./amazon-now";
+import { rejectConflictingDetailIdentity, verifyResilientRetailItems } from "./resilient-retail";
+import { advanceList, type Cursor, isHfcUrl, listCursor, readCardEvidence, readPageEvidence } from "./resilient-discovery";
+import { amazonUrl, type CoveredExclusion, currentAmazonDate, type DiscoveryCoverage, discoveryFilterForWindow, hasOrderIdentity, isChallengeUrl, MAX_RESILIENT_ORDERS, MAX_RESILIENT_PAGES, ResilientExportError, UnresolvedOrderError, withNavigationProof } from "./resilient-proof";
 import { recordWalletCardDiagnostic } from "./wallet-card-diagnostics";
 import { classifyWalletFundingCard } from "./wallet-card-classification";
 import { listedOrderId } from "./order-identifiers";
@@ -46,6 +49,8 @@ export type MinimalOrder = {
   status?: "cancelled";
   cancelledItems?: CancelledOrderListItem[];
   nowDetailUrl?: string;
+  hfcDetailUrl?: string;
+  fullCancellation?: boolean;
 };
 
 export type ListedOrder = Omit<MinimalOrder, "orderDateKey">;
@@ -143,11 +148,13 @@ export function parseOrderSummaryAdjustments(
 async function extractOrderSummaryAdjustments(
   targetPage: Page,
   diagnostics?: FailureDiagnostics,
+  failOnReadError = false,
 ): Promise<OrderAdjustment[]> {
   diagnostics?.at("adjustments", "ADJUSTMENT_READ_FAILED");
   const summary = targetPage.locator("#od-subtotals").first();
   if (
     (await summary.count().catch((error: unknown) => {
+      if (failOnReadError) throw error;
       diagnostics?.noteFailure("adjustments", "ADJUSTMENT_READ_FAILED", error);
       return 0;
     })) === 0
@@ -159,6 +166,7 @@ async function extractOrderSummaryAdjustments(
     .locator(".a-row")
     .allInnerTexts()
     .catch((error: unknown) => {
+      if (failOnReadError) throw error;
       diagnostics?.noteFailure("adjustments", "ADJUSTMENT_READ_FAILED", error);
       return [];
     });
@@ -339,6 +347,14 @@ async function requireAuthentication(targetPage: Page): Promise<void> {
   }
 }
 
+async function requireResilientAuthentication(targetPage: Page): Promise<void> {
+  const url = amazonUrl(targetPage.url());
+  if (!url) throw new ResilientExportError("ROUTE_UNSAFE");
+  if (isChallengeUrl(url) || await targetPage.locator(
+    "#signInSubmit,#ap_email,#ap_password,#auth-mfa-otpcode,#captchacharacters,form[action*=validateCaptcha]",
+  ).count()) throw new AuthenticationRequiredError();
+}
+
 function directHeader(orderId: string): OrderHeader {
   return {
     id: orderId,
@@ -368,6 +384,7 @@ interface OrderPageSelection {
   maxOrders: number;
   previousOrders?: MinimalOrder[];
   cardKinds?: Map<string, ListedCardKind>;
+  proof?: { year?: number; seen: Set<string>; exclusions: CoveredExclusion[] };
 }
 
 function assertMatchingListedFacts(
@@ -425,7 +442,11 @@ async function readCurrentOrderPage(
 
   for (let i = 0; i < count; i++) {
     const card = cards.nth(i);
-    if (!(await card.isVisible())) continue;
+    if (!(await card.isVisible())) {
+      if (selection?.proof && await card.evaluate((el, selector) =>
+        !el.parentElement?.closest(selector), ORDER_CARD_SELECTOR)) unresolved();
+      continue;
+    }
     diagnostics?.listCandidate();
     const text = await card.innerText({ timeout: 1500 }).catch(() => "");
     const nested = await card.evaluate(
@@ -475,6 +496,15 @@ async function readCurrentOrderPage(
     } catch {
       unresolved();
     }
+    const proof = selection?.proof;
+    const cardEvidence = proof && await readCardEvidence(card, orderId, ORDER_CARD_SELECTOR);
+    if (proof && cardEvidence) {
+      if (proof.seen.has(orderId.toLowerCase()) ||
+          (proof.year !== undefined && Math.trunc(orderDateKey / 10000) !== proof.year) ||
+          parseOrderIdFromText(cardEvidence.header) !== orderId ||
+          parseOrderDateFromText(cardEvidence.header) !== orderDateKey) unresolved();
+      proof.seen.add(orderId.toLowerCase());
+    }
     dates.push(orderDateKey);
     diagnostics?.listCandidate({ orderId, orderDate: keyToIso(orderDateKey) });
     const previousFlight = cardKinds.get(orderId);
@@ -514,6 +544,7 @@ async function readCurrentOrderPage(
           flightRoute: flight.routingKey, flightStatus: flight.status,
           date: orderDateKey, amount,
         });
+        if (proof && inWindow) proof.exclusions.push({ orderId, orderDate: keyToIso(orderDateKey), reason: "FLIGHT_BOOKING" });
         if (!previousFlight && inWindow)
           diagnostics?.listAudit(
             "LIST_FLIGHT_BOOKING_EXCLUDED",
@@ -561,7 +592,7 @@ async function readCurrentOrderPage(
             card,
             orderId,
             keyToIso(orderDateKey),
-            requireAuthentication,
+            proof ? requireResilientAuthentication : requireAuthentication,
           );
         } catch (error) {
           diagnostics?.listAudit("LIST_ORDER_UNRESOLVED", 1);
@@ -573,6 +604,7 @@ async function readCurrentOrderPage(
           date: orderDateKey,
           amount: 0,
         });
+        if (proof) proof.exclusions.push({ orderId, orderDate: keyToIso(orderDateKey), reason: "ALEXA_PLUS_UPGRADE" });
         if (!previous)
           diagnostics?.listAudit(
             "LIST_DIGITAL_UPGRADE_EXCLUDED",
@@ -593,6 +625,7 @@ async function readCurrentOrderPage(
       selectedIndexes.get(orderId) ??
       (selection?.orderOffset ?? 0) + selectedIndexes.size - previousCount;
     const inspectKind =
+      !!proof ||
       !selection ||
       candidateIndex < selection.maxOrders ||
       selectedIndexes.has(orderId) ||
@@ -637,6 +670,8 @@ async function readCurrentOrderPage(
         amount: fundingAmount,
       });
     if (funding) {
+      if (proof && selection && orderDateKey >= selection.startKey && orderDateKey <= selection.endKey)
+        proof.exclusions.push({ orderId, orderDate: keyToIso(orderDateKey), reason: "WALLET_FUNDING" });
       if (!previousKind) {
         diagnostics?.walletFundingExcluded(
           [...cardKinds.values()].filter((kind) => kind.funding).length,
@@ -662,15 +697,19 @@ async function readCurrentOrderPage(
     const orderIndex =
       selectedIndexes.get(orderId) ??
       (selection?.orderOffset ?? 0) + selectedIndexes.size - previousCount;
+    if (proof && selection && orderDateKey >= selection.startKey && orderDateKey <= selection.endKey &&
+        orderIndex >= selection.maxOrders) throw new ResilientExportError("ORDER_CAP_REACHED");
     const selected =
       selectedIndexes.has(orderId) ||
       !selection ||
       (orderDateKey >= selection.startKey &&
         orderDateKey <= selection.endKey &&
         orderIndex < selection.maxOrders);
-    if (selected) {
-      selectedIndexes.set(orderId, orderIndex);
-      diagnostics?.select(order, orderIndex);
+    if (selected || proof) {
+      if (selected) {
+        selectedIndexes.set(orderId, orderIndex);
+        diagnostics?.select(order, orderIndex);
+      }
       if (wallet === "unverified")
         diagnostics?.note("list", "LIST_WALLET_LABEL_UNVERIFIED");
       if (wallet === "unavailable")
@@ -696,6 +735,18 @@ async function readCurrentOrderPage(
         );
       }
       order.orderTotal = safeMoney(total);
+      if (selected && cardEvidence) {
+        if (cardEvidence.fullCancellation) order.fullCancellation = true;
+        if (cardEvidence.hfcHref) {
+          const route = amazonUrl(cardEvidence.hfcHref, targetPage.url());
+          if (!route) throw new ResilientExportError("ROUTE_UNSAFE");
+          if (route.pathname === "/pay/transaction-details") {
+            if (order.nowDetailUrl || order.status === "cancelled" || !isHfcUrl(route, orderId))
+              throw new ResilientExportError("ROUTE_UNSAFE");
+            order.hfcDetailUrl = route.href;
+          }
+        }
+      }
     }
     const previous = dedupe.get(orderId) ?? known.get(orderId);
     if (previous && selected) assertMatchingListedFacts(previous, order);
@@ -805,6 +856,171 @@ export async function listOrders(
   };
 }
 
+/** Enumerate the entire selected filter before returning any detail candidates. */
+export async function listOrdersWithCoverage(
+  startDate: string,
+  endDate: string,
+  maxOrders: number,
+  diagnostics: FailureDiagnostics,
+  discoveryDate = currentAmazonDate(),
+): Promise<{
+  orders: ListedOrder[];
+  exclusions: CoveredExclusion[];
+  coverage: DiscoveryCoverage;
+}> {
+  const startKey = parseInputDate(startDate);
+  const endKey = parseInputDate(endDate);
+  const year = Math.trunc(startKey / 10000);
+  if (
+    startKey > endKey ||
+    Math.trunc(endKey / 10000) !== year ||
+    !Number.isInteger(maxOrders) ||
+    maxOrders < 1 ||
+    maxOrders > MAX_RESILIENT_ORDERS
+  )
+    throw new ResilientExportError("ARGUMENT_INVALID");
+
+  const filter = discoveryFilterForWindow(startDate, endDate, discoveryDate);
+  const recent = filter === "last30";
+  const proof = {
+    year: recent ? undefined : year,
+    seen: new Set<string>(),
+    exclusions: [] as CoveredExclusion[],
+  };
+  const cardKinds = new Map<string, ListedCardKind>();
+  const listed: MinimalOrder[] = [];
+  const inWindow = (order: MinimalOrder): boolean =>
+    order.orderDateKey >= startKey && order.orderDateKey <= endKey;
+  const pages: DiscoveryCoverage["pages"] = [];
+  const targetPage = await getPage(diagnostics);
+  let next =
+    "https://www.amazon.in/your-orders/orders?timeFilter=" +
+    filter +
+    "&language=en_GB";
+  let cursor: Cursor | undefined;
+  let declaredCount: number | null = null;
+  let lastVisiblePage = 0;
+  let selectedCount = 0;
+  for (let index = 1; index <= MAX_RESILIENT_PAGES; index++) {
+    const previousSize = proof.seen.size;
+    const previousIds = new Set(proof.seen);
+    const signals = await withNavigationProof(
+      targetPage,
+      (url) => {
+        const actual = listCursor(url, filter);
+        if (!cursor && actual?.kind === "page" && actual.value === 0)
+          return true;
+        return (
+          actual !== null &&
+          actual?.kind === cursor?.kind &&
+          actual?.value === cursor?.value
+        );
+      },
+      async () => {
+        diagnostics.at("list", "LIST_NAVIGATION_FAILED");
+        await targetPage.goto(next, {
+          waitUntil: "domcontentloaded",
+          timeout: 15000,
+        });
+        await requireResilientAuthentication(targetPage);
+        await targetPage
+          .locator(ORDER_CARD_SELECTOR + ", .num-orders, #time-filter")
+          .first()
+          .waitFor({ state: "attached", timeout: 3000 });
+        const parsed = await readCurrentOrderPage(targetPage, diagnostics, {
+          startKey,
+          endKey,
+          maxOrders,
+          orderOffset: selectedCount,
+          cardKinds,
+          proof,
+        });
+        listed.push(...parsed.orders);
+        selectedCount += parsed.orders.filter(inWindow).length;
+        if (selectedCount >= MAX_RESILIENT_ORDERS)
+          throw new ResilientExportError("ORDER_CAP_REACHED");
+        const evidence = await readPageEvidence(
+          targetPage,
+          filter,
+          index,
+          ORDER_CARD_SELECTOR,
+        );
+        await requireResilientAuthentication(targetPage);
+        return evidence;
+      },
+    );
+    const records = proof.seen.size - previousSize;
+    lastVisiblePage = Math.max(lastVisiblePage, signals.lastVisiblePage);
+    pages.push({ page: index, records, cursor: cursor ?? null });
+
+    if (index === 1) declaredCount = signals.declaredCount;
+    if (
+      signals.recordIds.length !== records ||
+      signals.recordIds.some(
+        (id) => previousIds.has(id) || !proof.seen.has(id),
+      ) ||
+      records > 100 ||
+      (cursor?.kind === "startIndex" && records > 10) ||
+      declaredCount !== signals.declaredCount ||
+      (recent && declaredCount === null) ||
+      (declaredCount !== null && proof.seen.size > declaredCount) ||
+      (records === 0 && (index !== 1 || declaredCount !== 0 || !!signals.next))
+    )
+      throw new ResilientExportError("DISCOVERY_UNPROVEN");
+
+    if (!signals.next) {
+      if (
+        index < lastVisiblePage ||
+        (declaredCount !== null && proof.seen.size !== declaredCount) ||
+        (!signals.disabledNext && (recent || declaredCount === null)) ||
+        (recent && currentAmazonDate() !== discoveryDate)
+      )
+        throw new ResilientExportError("DISCOVERY_UNPROVEN");
+      const orders = listed
+        .filter(inWindow)
+        .map(({ orderDateKey: _orderDateKey, ...order }) => order);
+      const termination =
+        !recent && records === 0
+          ? "EMPTY_YEAR"
+          : signals.disabledNext
+            ? "DISABLED_NEXT"
+            : "YEAR_COUNT";
+      return {
+        orders,
+        exclusions: proof.exclusions,
+        coverage: {
+          filter,
+          discoveryDate,
+          termination,
+          pagesScanned: index,
+          pageLimit: MAX_RESILIENT_PAGES,
+          orderLimit: maxOrders,
+          declaredCount,
+          pages,
+          observedCount: proof.seen.size,
+          outsideWindowCount:
+            proof.seen.size - orders.length - proof.exclusions.length,
+        },
+      };
+    }
+    if (declaredCount !== null && declaredCount <= proof.seen.size)
+      throw new ResilientExportError("DISCOVERY_UNPROVEN");
+    if (index === MAX_RESILIENT_PAGES)
+      throw new ResilientExportError("PAGE_CAP_REACHED");
+    const pageUrl = targetPage.url();
+    const previous =
+      cursor ?? listCursor(new URL(pageUrl), filter) ?? undefined;
+    ({ next, cursor } = advanceList(
+      signals.next,
+      pageUrl,
+      filter,
+      previous,
+      records,
+    ));
+  }
+  throw new ResilientExportError("PAGE_CAP_REACHED");
+}
+
 export function createCancelledOrderListDetail(
   orderId: string,
   listedOrder: ListedOrder | undefined,
@@ -856,10 +1072,12 @@ export async function extractOrderItems(
   diagnostics?: ItemDiagnostics,
   listedOrder?: ListedOrder,
   trace?: FailureDiagnostics,
+  resilient = false,
 ) {
   const targetPage = await getPage(trace);
+  const authenticate = resilient ? requireResilientAuthentication : requireAuthentication;
   trace?.at("detail", "DETAIL_NAVIGATION_FAILED");
-  await requireAuthentication(targetPage);
+  await authenticate(targetPage);
   if (listedOrder?.nowDetailUrl) {
     if (listedOrder.orderId !== orderId) {
       throw new DiagnosticError("detail", "DETAIL_ORDER_MISMATCH", "Selected order identity does not match.");
@@ -869,7 +1087,7 @@ export async function extractOrderItems(
     }
     trace?.provenance("amazon-now-order-details");
     const detail = await extractNowOrder(targetPage, orderId, listedOrder.nowDetailUrl,
-      (authPage = targetPage) => requireAuthentication(authPage), trace, listedOrder.orderTotal);
+      (authPage = targetPage) => authenticate(authPage), trace, listedOrder.orderTotal);
     trace?.detail(detail);
     return detail;
   }
@@ -879,7 +1097,8 @@ export async function extractOrderItems(
     waitUntil: "domcontentloaded",
     timeout: 15000,
   });
-  await requireAuthentication(targetPage);
+  await authenticate(targetPage);
+  if (resilient) await rejectConflictingDetailIdentity(targetPage, orderId);
   trace?.at("detail", "DETAIL_SELECTOR_MISSING");
   await targetPage
     .waitForSelector(
@@ -887,14 +1106,15 @@ export async function extractOrderItems(
       { timeout: 2500 },
     )
     .catch((error: unknown) => {
+      if (resilient && (!(error instanceof Error) || error.name !== "TimeoutError")) throw error;
       trace?.noteFailure("detail", "DETAIL_SELECTOR_MISSING", error);
     });
 
   // Capture the bounded order summary before invoice fallback can navigate away.
-  const adjustments = await extractOrderSummaryAdjustments(targetPage, trace);
+  const adjustments = await extractOrderSummaryAdjustments(targetPage, trace, resilient);
   trace?.captureAdjustments(adjustments);
   const cancellationConfirmed =
-    listedOrder?.status === "cancelled" &&
+    listedOrder?.status === "cancelled" && (!resilient || listedOrder.fullCancellation === true) &&
     (await targetPage
       .locator(
         '[data-component="cancelled"], [data-component="cancelledOrderBanner"]',
@@ -913,12 +1133,17 @@ export async function extractOrderItems(
   );
   trace?.authoritativeTotal(detailOrderTotal);
 
+  if (resilient) {
+    const cancelled = createCancelledOrderListDetail(orderId, listedOrder, cancellationConfirmed, adjustments, detailOrderTotal);
+    if (cancelled) return cancelled;
+  }
   trace?.provenance("order-detail");
   trace?.at("items", "ITEM_EXTRACTION_FAILED");
-  let items = await extractItems(targetPage, header, diagnostics).catch((error: unknown) => {
+  let items = resilient ? (await extractDataComponentItems(targetPage, header, CURRENCY, diagnostics)) ?? [] : await extractItems(targetPage, header, diagnostics).catch((error: unknown) => {
     trace?.noteFailure("items", "ITEM_EXTRACTION_FAILED", error);
     return [];
   });
+  if (resilient) await verifyResilientRetailItems(targetPage, items);
   trace?.captureItems(
     items.map((item) => ({
       asin: item.asin,
@@ -955,13 +1180,14 @@ export async function extractOrderItems(
       waitUntil: "domcontentloaded",
       timeout: 12000,
     });
-    await requireAuthentication(targetPage);
+    await authenticate(targetPage);
     trace?.at("invoice", "INVOICE_SELECTOR_MISSING");
     await targetPage
       .waitForSelector('[data-component="purchasedItems"], table', {
         timeout: 2000,
       })
       .catch((error: unknown) => {
+        if (resilient && (!(error instanceof Error) || error.name !== "TimeoutError")) throw error;
         trace?.noteFailure("invoice", "INVOICE_SELECTOR_MISSING", error);
       });
     trace?.at("invoice", "INVOICE_EXTRACTION_FAILED");
@@ -971,6 +1197,7 @@ export async function extractOrderItems(
       CURRENCY,
       diagnostics,
     ).catch((error: unknown) => {
+      if (resilient) throw error;
       trace?.noteFailure("invoice", "INVOICE_EXTRACTION_FAILED", error);
       return null;
     });
@@ -998,6 +1225,75 @@ export async function extractOrderItems(
       itemTotal: safeMoney(item.totalPrice),
     })),
   };
+}
+
+/** Mark only the independently verified unsupported presentations as local. */
+export async function extractResilientOrder(
+  summary: ListedOrder,
+  trace: FailureDiagnostics,
+): Promise<Awaited<ReturnType<typeof extractOrderItems>>> {
+  const target = page;
+  if (!target || target.isClosed()) throw new ResilientExportError("SYSTEMIC_FAILURE");
+  const id = summary.orderId;
+  if (summary.hfcDetailUrl) {
+    const url = amazonUrl(summary.hfcDetailUrl);
+    if (!url || !isHfcUrl(url, id)) throw new ResilientExportError("ROUTE_UNSAFE");
+    await withNavigationProof(target, candidate => isHfcUrl(candidate, id), async () => {
+      await target.goto(url.href, { waitUntil: "domcontentloaded", timeout: 15000 });
+      await requireResilientAuthentication(target);
+      await target.getByText(/^Transaction details$/i).first().waitFor({ timeout: 3000 });
+      await rejectConflictingDetailIdentity(target, id);
+    });
+    throw new UnresolvedOrderError("HFC_VOUCHER_UNSUPPORTED");
+  }
+  const allows = (url: URL): boolean => summary.nowDetailUrl !== undefined
+    ? ["/uff/your-account/order-details", "/tez/browse/orderTracking"].includes(url.pathname) &&
+      hasOrderIdentity(url, id)
+    : ["/gp/your-account/order-details", "/your-orders/order-details",
+       "/gp/css/summary/print.html"].includes(url.pathname) && hasOrderIdentity(url, id);
+
+  if (summary.nowDetailUrl && summary.status === "cancelled") {
+    const route = amazonUrl(summary.nowDetailUrl);
+    if (!summary.fullCancellation || !route || !allows(route))
+      throw new ResilientExportError("ROUTE_UNSAFE");
+    await withNavigationProof(target, allows, async () => {
+      await target.goto(route.href, { waitUntil: "domcontentloaded", timeout: 15000 });
+      await requireResilientAuthentication(target);
+      await target.waitForURL(url => url.pathname === "/tez/browse/orderTracking", { timeout: 5000 });
+      await requireResilientAuthentication(target);
+      const current = amazonUrl(target.url());
+      if (!current || !allows(current)) throw new ResilientExportError("ROUTE_UNSAFE");
+      const cancelText = /^(?:Order cancelled|Your order (?:is|was|has been) cancelled)$/i;
+      await target.getByText(cancelText).first().waitFor({ timeout: 3000 });
+      const ownsCancellation = await target.evaluate(({ id, statusPattern }) => {
+        const current = (el: Element): boolean => {
+          for (let node: Element | null = el; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (node.hasAttribute("hidden") || node.getAttribute("aria-hidden") === "true" ||
+                style.display === "none" || ["hidden", "collapse"].includes(style.visibility) ||
+                style.opacity === "0" || style.textDecorationLine.includes("line-through") ||
+                node.matches("s,del,strike")) return false;
+          }
+          return el.getClientRects().length > 0;
+        };
+        const nodes = Array.from(document.body.querySelectorAll("*"));
+        if (nodes.length > 8000) return false;
+        const text = (el: Element): string => (el.textContent ?? "").replace(/\s+/g, " ").trim();
+        const identity = /^(?:#\s*)?(?:\d{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
+        const exact = nodes.filter(el => current(el) && identity.test(text(el)) &&
+          !Array.from(el.children).some(child => identity.test(text(child))));
+        if (exact.length !== 1 || text(exact[0]).replace(/^#\s*/, "") !== id) return false;
+        const shown = (document.body.innerText ?? "").replace(/\s+/g, " ");
+        return [...shown.matchAll(/\bOrder ID\s*:?\s*#?\s*([a-z0-9-]+)/gi)].some(m => m[1] === id) &&
+          nodes.some(el => current(el) && new RegExp(statusPattern, "i").test(text(el))) &&
+          !/\b(?:partially cancel|some items (?:were )?cancel|partially fulfilled)\b/i.test(shown);
+      }, { id, statusPattern: cancelText.source });
+      if (!ownsCancellation) throw new ResilientExportError("ROUTE_UNSAFE");
+    });
+    throw new UnresolvedOrderError("NOW_CANCELLATION_UNSUPPORTED");
+  }
+  return withNavigationProof(target, allows, () =>
+    extractOrderItems(id, trace.itemDiagnostics, summary, trace, true));
 }
 
 const tools: Tool[] = [
@@ -1087,6 +1383,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     };
   }
 });
+
+export async function closeResilientBrowser(): Promise<void> {
+  const context = browserContext;
+  const healthy = context !== null && page !== null && !page.isClosed();
+  try {
+    await context?.close();
+  } catch {
+    throw new ResilientExportError("SYSTEMIC_FAILURE");
+  }
+  if (!healthy) throw new ResilientExportError("SYSTEMIC_FAILURE");
+}
 
 export async function closeBrowser(): Promise<void> {
   if (browserContext) await browserContext.close().catch(() => {});
