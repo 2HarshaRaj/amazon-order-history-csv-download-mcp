@@ -4,9 +4,11 @@ import { makeTestDirectory } from "../../helpers/temp-directory";
 import {
   parseCliOptions,
   runResilientExport,
+  type JsonOrder,
   type ResilientCliOptions,
 } from "../../../src/poc/export-json";
 import { AuthenticationRequiredError } from "../../../src/poc/hardened-index-v3";
+import { NOW_LINE_TOTAL_ONLY } from "../../../src/poc/now-line-total";
 import {
   DiagnosticError,
   type FailureDiagnostics,
@@ -359,6 +361,95 @@ test("validator refuses unknown versions, bad partitions, money and unallowliste
   expect(() =>
     validateResilientResult(valid, { ...expected, batchId: orderId(9) }),
   ).toThrow("RESULT_INVALID");
+});
+
+test("native v4 rejects oversized v2 item arrays before inspecting their entries", async () => {
+  const valid = await runResilientExport(options, scenario([summaries[0]]));
+  const [outcome] = valid.outcomes;
+  if (outcome.status !== "verified") throw new Error("Invalid test fixture");
+
+  const items = Array.from({ length: 101 }, () => outcome.order.items[0]);
+  const inspectEntry = jest.fn(() => {
+    throw new Error("Oversized collection entry was inspected");
+  });
+  Object.defineProperty(items, "0", { get: inspectEntry });
+  const candidate = {
+    ...valid,
+    outcomes: [{ ...outcome, order: { ...outcome.order, items } }],
+  };
+
+  expect(() =>
+    validateResilientResult(candidate, {
+      ...options,
+      discoveryDate: valid.coverage.discoveryDate,
+    }),
+  ).toThrow("RESULT_INVALID");
+  expect(inspectEntry).not.toHaveBeenCalled();
+});
+
+test("v2 preserves both allowed null-money shapes and rejects malformed or extra nested fields", async () => {
+  const valid = await runResilientExport(options, scenario([summaries[0]]));
+  const [outcome] = valid.outcomes;
+  if (outcome.status !== "verified") throw new Error("Invalid test fixture");
+  const expected = { ...options, discoveryDate: valid.coverage.discoveryDate };
+  const [line] = outcome.order.items;
+  const cancelled: JsonOrder = {
+    ...outcome.order,
+    status: "cancelled",
+    orderTotal: null,
+    items: [
+      {
+        ...line,
+        unitPrice: null,
+        itemTotal: null,
+        extractionSource: "cancelled-order-list",
+      },
+    ],
+  };
+  const lineTotalOnly: JsonOrder = {
+    ...outcome.order,
+    orderUrl:
+      "https://www.amazon.in/uff/your-account/order-details?orderID=" +
+      outcome.orderId,
+    items: [
+      {
+        ...line,
+        quantity: 2,
+        unitPrice: null,
+        extractionSource: NOW_LINE_TOTAL_ONLY,
+      },
+    ],
+  };
+  const withOrder = (order: unknown): unknown => ({
+    ...valid,
+    outcomes: [{ ...outcome, order }],
+  });
+
+  for (const order of [cancelled, lineTotalOnly]) {
+    expect(validateResilientResult(withOrder(order), expected)).toEqual(
+      withOrder(order),
+    );
+  }
+  for (const order of [
+    { ...cancelled, items: [{ ...cancelled.items[0], itemTotal: 0 }] },
+    {
+      ...lineTotalOnly,
+      items: [{ ...lineTotalOnly.items[0], debug: "synthetic" }],
+    },
+    { ...lineTotalOnly, items: [{ ...lineTotalOnly.items[0], quantity: "2" }] },
+    {
+      ...lineTotalOnly,
+      items: [
+        { ...lineTotalOnly.items[0], quantity: Number.MAX_SAFE_INTEGER + 1 },
+      ],
+    },
+    { ...lineTotalOnly, items: null },
+    { ...lineTotalOnly, orderTotal: Infinity },
+  ]) {
+    expect(() => validateResilientResult(withOrder(order), expected)).toThrow(
+      "RESULT_INVALID",
+    );
+  }
 });
 
 test("only the current inclusive 14-day same-year window selects last30 using India time", () => {

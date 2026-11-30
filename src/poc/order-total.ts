@@ -1,5 +1,5 @@
 import type { Locator, Page } from "playwright";
-import { z } from "zod";
+import { z } from "zod/v4";
 import { Money, parseMoney } from "../core/types/money";
 import { DiagnosticError } from "./failure-diagnostics";
 

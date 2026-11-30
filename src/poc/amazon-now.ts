@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 import type { ElementHandle, Frame, Locator, Page } from "playwright";
-import { z } from "zod";
+import { z } from "zod/v4";
 import {
   DiagnosticError,
   FailureDiagnostics,
