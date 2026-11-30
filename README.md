@@ -961,9 +961,10 @@ Last 30 days requires all of the following on every request:
   end. This applies to one-page and zero-record results. If that UI omits
   terminal evidence, the request fails with `DISCOVERY_UNPROVEN`.
 
-The outside-card text check ignores text-only, non-rendered HTML
-`<noscript>` elements when Chromium confirms scripting is enabled. It
-also exempts the exact `1 order placed in` element after the unique, current
+The outside-card text check ignores raw text in HTML `<noscript>` when
+Chromium confirms scripting is enabled and both the text-only element and
+its text range have no layout rectangles. It also exempts the exact
+`1 order placed in` element after the unique, current
 count passes the selected-filter ownership check. Explicit unowned
 order-card markers and other visible or hidden order evidence still fail
 discovery. The producer still requires count reconciliation and terminal

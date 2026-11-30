@@ -196,13 +196,22 @@ export async function readPageEvidence(
       const scriptingEnabled =
         document.contentType === "text/html" &&
         window.matchMedia("(scripting: enabled)").matches;
-      const inertNoscript = (el: Element): boolean =>
-        scriptingEnabled &&
-        el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
-        el.localName === "noscript" &&
-        el.childNodes.length === 1 &&
-        el.firstChild?.nodeType === Node.TEXT_NODE &&
-        el.getClientRects().length === 0;
+      const inertNoscript = (el: Element): boolean => {
+        const child = el.firstChild;
+        if (
+          !scriptingEnabled ||
+          el.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
+          el.localName !== "noscript" ||
+          el.childNodes.length !== 1 ||
+          child?.nodeType !== Node.TEXT_NODE ||
+          el.getClientRects().length !== 0
+        )
+          return false;
+        // display: contents can render text without creating an element box.
+        const range = document.createRange();
+        range.selectNodeContents(child);
+        return range.getClientRects().length === 0;
+      };
       if (
         nodes.some(
           (el) =>

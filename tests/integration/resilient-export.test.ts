@@ -492,6 +492,52 @@ testBrowser("resilient producer with offline Chromium", () => {
     });
   });
 
+  test("rejects visible noscript text when display contents removes the element box", async () => {
+    const page = await context.newPage();
+    const outsideId = id(99);
+    await page.setContent(
+      oneOrderPage + "<noscript>" + outsideId + "</noscript>",
+    );
+    const read = () =>
+      discovery.readPageEvidence(page, "last30", 1, ".order-card");
+    await expect(read()).resolves.toMatchObject({
+      declaredCount: 1,
+      disabledNext: true,
+    });
+
+    await page.addStyleTag({
+      content: "noscript { display: contents !important }",
+    });
+    const evidence = await page
+      .locator("noscript")
+      .evaluate((node, identity) => {
+        const text = node.firstChild;
+        if (!text) throw new Error("Synthetic fallback is missing its text");
+        const range = document.createRange();
+        range.selectNodeContents(text);
+        return {
+          scriptingEnabled: window.matchMedia("(scripting: enabled)").matches,
+          textOnly:
+            node.childNodes.length === 1 && text.nodeType === Node.TEXT_NODE,
+          display: getComputedStyle(node).display,
+          elementRects: node.getClientRects().length,
+          textRects: range.getClientRects().length,
+          textInBody: document.body.innerText.includes(identity),
+        };
+      }, outsideId);
+    expect(evidence).toMatchObject({
+      scriptingEnabled: true,
+      textOnly: true,
+      display: "contents",
+      elementRects: 0,
+      textInBody: true,
+    });
+    expect(evidence.textRects).toBeGreaterThan(0);
+    await expect(read()).rejects.toMatchObject({
+      reason: "DISCOVERY_UNPROVEN",
+    });
+  });
+
   test("a noscript with element children retains its outside-card text checks", async () => {
     const page = await context.newPage();
     await page.setContent(oneOrderPage + inertFallback);
