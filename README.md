@@ -35,7 +35,7 @@ npx --yes playwright install chromium
 npx --yes amz-order-history-csv-mcp
 ```
 
-Node.js 18 or newer is required.
+Node.js 20 or newer is required.
 
 For source development, clone the repository and build it locally:
 
@@ -1405,6 +1405,36 @@ Native Windows tests also reject noncanonical aliases and junctions and verify
 first/repeated owner-only report writes. Wallet adversarial fixtures exercise
 both LF and CRLF explicitly. These tests do not access authenticated Amazon
 profiles or Google Sheets.
+
+### Runtime dependency security (Issue #25)
+
+Use `npm ci` for the reviewed source tree, then run `npm audit --omit=dev`
+and `npm audit` separately. The audited lockfile selects MCP SDK 1.32.0 and
+Zod 4.6.7. Application schemas import `zod/v4` explicitly. The SDK bundles
+support for legacy schemas, so package inventory alone cannot establish
+which parser a request exercises. The stdio and producer smoke checks run
+with Zod v3 validation blocked. Keep the existing bounds before parsing
+browser data. The resilient envelope and exit contract remain version 2.
+
+The patched Hono Node adapter in the SDK dependency tree requires Node.js
+20 or newer. The Node 18-compatible adapter line still falls within
+`GHSA-rmxm-3fg6-px4f`.
+
+The remediation audit found no runtime findings. The full audit found
+13 development-only package entries (11 high, 1 moderate, 1 low). They
+are Babel, Browserslist and its mapping package, glob and cache packages,
+js-yaml, and five TypeScript ESLint entries inherited through Minimatch.
+Handlebars was patched within ts-jest's existing range. The remaining
+Minimatch advisory, `GHSA-g3hv-75wg-m249`, requires reviewing its lint
+parent and supported TypeScript versions before changing the tooling.
+A fresh audit may report new findings. npm does not audit the bundled
+Chromium binary.
+
+For coordinated Windows catch-up, PAL validates the producer's reviewed
+root Git tree before it invokes the version 2 CLI. A dependency or lockfile
+update requires a separate PAL compatibility pin review, even when the
+wire format is unchanged. Verify the final merged producer tree and
+validate the paired clean builds before any owner-approved deployment.
 
 ### Testing with MCP Inspector
 

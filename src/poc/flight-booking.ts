@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 import type { Locator } from "playwright";
-import { z } from "zod";
+import { z } from "zod/v4";
 import { DiagnosticError } from "./failure-diagnostics";
 
 // Public service catalogue identity observed independently of any owner booking.

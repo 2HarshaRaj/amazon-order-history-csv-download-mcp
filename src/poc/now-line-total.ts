@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 import type { Page } from "playwright";
-import { z } from "zod";
+import { z } from "zod/v4";
 import { getInvoiceUrl } from "../amazon/extractors/invoice";
 import { DiagnosticError } from "./failure-diagnostics";
 

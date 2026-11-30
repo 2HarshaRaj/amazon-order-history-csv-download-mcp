@@ -16,7 +16,7 @@ import { homedir } from "os";
 import { dirname, join, resolve } from "path";
 import { promisify } from "util";
 import { version as playwrightVersion } from "playwright/package.json";
-import { z } from "zod";
+import { z } from "zod/v4";
 
 export const DIAGNOSTIC_DIRECTORY = join(
   homedir(),

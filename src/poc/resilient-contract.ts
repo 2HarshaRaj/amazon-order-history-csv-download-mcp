@@ -1,7 +1,7 @@
 import { lstat, rename, rm, writeFile } from "fs/promises";
 import { randomUUID } from "crypto";
 import { basename, dirname } from "path";
-import { z } from "zod";
+import { z } from "zod/v4";
 import { privateDirectory, safeDiagnosticTitle } from "./failure-diagnostics";
 import type { JsonOrder } from "./export-json";
 import { NOW_LINE_TOTAL_ONLY } from "./now-line-total";
