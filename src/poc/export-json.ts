@@ -10,6 +10,7 @@ import {
   FailureReport,
   safeFailureMessage,
   writeFailureReport,
+  writeResilientRetailDiagnostic,
 } from "./failure-diagnostics";
 
 import {
@@ -26,6 +27,10 @@ import { validateNowUrl } from "./amazon-now";
 import { NOW_LINE_TOTAL_ONLY } from "./now-line-total";
 import { BATCH_ID, isBoundOutput, RESILIENT_KIND, RESILIENT_VERSION, resultCounts, type ResilientOutcome, type ResilientResult, validateResilientResult, validateVerifiedOrder, writeResilientResult } from "./resilient-contract";
 import { currentAmazonDate, ResilientExportError, UnresolvedOrderError } from "./resilient-proof";
+import {
+  getResilientRetailDiagnostic,
+  type ResilientRetailDiagnostic,
+} from "./resilient-retail-diagnostics";
 
 const MAX_ORDERS = 50;
 const DEFAULT_MAX_ORDERS = 20;
@@ -574,6 +579,7 @@ interface ResilientDependencies {
   extract: typeof extractResilientOrder;
   close: typeof closeBrowser;
   write: typeof writeResilientResult;
+  report?: (diagnostic: ResilientRetailDiagnostic) => Promise<void>;
 }
 
 /** No consumable file exists until discovery, every terminal outcome, contract
@@ -638,10 +644,27 @@ export async function runResilientExport(
   } catch (error) {
     const authentication = error instanceof AuthenticationRequiredError ||
       error instanceof ResilientExportError && error.reason === "AUTHENTICATION_REQUIRED";
-    if (!closing && !authentication) await dependencies.close().catch(() => {});
+    if (!closing && !authentication) {
+      try {
+        await dependencies.close();
+      } catch {
+        /* Preserve the original failure during browser cleanup. */
+      }
+    }
     if (authentication) throw new ResilientExportError("AUTHENTICATION_REQUIRED");
     if (phase === "output") throw new ResilientExportError("OUTPUT_FAILED");
-    if (error instanceof ResilientExportError) throw error;
+    if (error instanceof ResilientExportError) {
+      const diagnostic =
+        phase === "order" ? getResilientRetailDiagnostic(error) : undefined;
+      if (diagnostic) {
+        try {
+          await (dependencies.report ?? writeResilientRetailDiagnostic)(diagnostic);
+        } catch {
+          /* Reporting must never replace the original fatal failure. */
+        }
+      }
+      throw error;
+    }
     if (error instanceof DiagnosticError) {
       if (error.reason === "DETAIL_ORDER_MISMATCH")
         throw new ResilientExportError("ROUTE_UNSAFE");

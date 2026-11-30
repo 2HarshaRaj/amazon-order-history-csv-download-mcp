@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "path";
 import { promisify } from "util";
 import { version as playwrightVersion } from "playwright/package.json";
 import { z } from "zod/v4";
+import { resilientRetailDiagnosticSchema } from "./resilient-retail-diagnostics";
 
 export const DIAGNOSTIC_DIRECTORY = join(
   homedir(),
@@ -1003,6 +1004,27 @@ export async function writeFailureReport(
     )
       throw new Error("Diagnostic report exceeds size bound.");
   }
+  await persistFailureReport(serialized, directory, now);
+}
+
+/** Resilient retail failures have a separate minimal report shape. */
+export async function writeResilientRetailDiagnostic(
+  diagnostic: unknown,
+  directory = DIAGNOSTIC_DIRECTORY,
+  now = Date.now(),
+): Promise<void> {
+  const parsed = resilientRetailDiagnosticSchema.safeParse(diagnostic);
+  if (!parsed.success)
+    throw new Error("Diagnostic report failed safety validation.");
+  const serialized = `${JSON.stringify(parsed.data, null, 2)}\n`;
+  await persistFailureReport(serialized, directory, now);
+}
+
+async function persistFailureReport(
+  serialized: string,
+  directory: string,
+  now: number,
+): Promise<void> {
   const root = await privateDirectory(directory);
   // Expiry/invalid-file cleanup is safe before publication. Valid reports must
   // not be evicted until the replacement has been atomically published.

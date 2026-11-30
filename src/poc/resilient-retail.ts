@@ -4,6 +4,12 @@ import type { Item } from "../core/types/item";
 import { extractAsinFromUrl } from "../core/types/item";
 import { parseHeaderTotalText } from "./order-total";
 import { amazonUrl, ResilientExportError } from "./resilient-proof";
+import {
+  MAX_RETAIL_ROWS,
+  resilientRetailFailure,
+  type RetailComparisonReason,
+  type RetailDomReason,
+} from "./resilient-retail-diagnostics";
 
 export async function rejectConflictingDetailIdentity(
   page: Page,
@@ -37,13 +43,25 @@ export async function rejectConflictingDetailIdentity(
   if (!valid) throw new ResilientExportError("ROUTE_UNSAFE");
 }
 
+type RetailRow = {
+  name: string;
+  href: string;
+  values: string[];
+  quantity: number;
+};
+type RowRejection = { reason: RetailDomReason; matchCount?: number };
+type RetailProof =
+  | { reason: RetailDomReason; containerCount?: number }
+  | Array<RetailRow | RowRejection | null>
+  | null;
+
 /** Revalidate the modern reader against explicit owned INR and all item rows.
  * Its legacy fallbacks may synthesize zero from an absent price. */
 export async function verifyResilientRetailItems(
   page: Page,
   items: Item[],
 ): Promise<void> {
-  const proof = await page.evaluate(() => {
+  const proof = await page.evaluate((limit): RetailProof => {
     const current = (el: Element): boolean => {
       for (let node: Element | null = el; node; node = node.parentElement) {
         const style = getComputedStyle(node);
@@ -65,10 +83,20 @@ export async function verifyResilientRetailItems(
     const region = '[data-component="purchasedItems"]';
     const containers = Array.from(document.querySelectorAll(region));
     const rows: Element[] = [];
-    if (!containers.length || containers.length > 100) return null;
+    if (!containers.length)
+      return { reason: "RETAIL_CONTAINERS_MISSING", containerCount: 0 };
+    if (containers.length > limit) return { reason: "RETAIL_CONTAINER_LIMIT" };
     for (const container of containers) {
-      if (!current(container) || container.parentElement?.closest(region))
-        return null;
+      if (!current(container))
+        return {
+          reason: "RETAIL_CONTAINER_NOT_CURRENT",
+          containerCount: containers.length,
+        };
+      if (container.parentElement?.closest(region))
+        return {
+          reason: "RETAIL_CONTAINER_NESTED",
+          containerCount: containers.length,
+        };
       const itemRows = Array.from(
         container.querySelectorAll(".a-fixed-left-grid"),
       );
@@ -77,7 +105,10 @@ export async function verifyResilientRetailItems(
           itemRows.some((other) => other !== row && other.contains(row)),
         )
       )
-        return null;
+        return {
+          reason: "RETAIL_ROW_SCOPES_OVERLAP",
+          containerCount: containers.length,
+        };
       const scopes = itemRows.length ? itemRows : [container];
       const fields = Array.from(
         container.querySelectorAll(
@@ -87,26 +118,37 @@ export async function verifyResilientRetailItems(
       if (
         fields.some((field) => !scopes.some((scope) => scope.contains(field)))
       )
-        return null;
+        return {
+          reason: "RETAIL_FIELDS_UNOWNED",
+          containerCount: containers.length,
+        };
       rows.push(...scopes);
     }
-    if (rows.length > 100) return null;
-    return rows.map((row) => {
+    if (rows.length > limit) return { reason: "RETAIL_ROW_LIMIT" };
+    const boundedCount = (count: number): number | undefined =>
+      count <= limit ? count : undefined;
+    return rows.map((row): RetailRow | RowRejection => {
       const titles = row.querySelectorAll(
         '[data-component="itemTitle"] a[href]',
       );
       const title = titles[0];
       const prices = row.querySelectorAll('[data-component="unitPrice"]');
       const price = prices[0];
-      if (
-        titles.length !== 1 ||
-        !current(title) ||
-        !text(title) ||
-        prices.length !== 1 ||
-        !current(price) ||
-        price.querySelector("s,del,strike")
-      )
-        return null;
+      if (titles.length !== 1)
+        return {
+          reason: "RETAIL_TITLE_COUNT",
+          matchCount: boundedCount(titles.length),
+        };
+      if (!current(title)) return { reason: "RETAIL_TITLE_NOT_CURRENT" };
+      if (!text(title)) return { reason: "RETAIL_TITLE_EMPTY" };
+      if (prices.length !== 1)
+        return {
+          reason: "RETAIL_PRICE_COUNT",
+          matchCount: boundedCount(prices.length),
+        };
+      if (!current(price)) return { reason: "RETAIL_PRICE_NOT_CURRENT" };
+      if (price.querySelector("s,del,strike"))
+        return { reason: "RETAIL_PRICE_STRUCK_DESCENDANT" };
       const format = /^(?:₹|INR\s*)\s*[\d,]+(?:\.\d{1,2})?$/;
       const values = [price, ...Array.from(price.querySelectorAll("span"))]
         .filter((node) => current(node) && format.test(text(node)))
@@ -114,16 +156,20 @@ export async function verifyResilientRetailItems(
       const quantities = Array.from(
         row.querySelectorAll('[data-component="quantity"], .od-item-view-qty'),
       );
+      if (!values.length) return { reason: "RETAIL_PRICE_EVIDENCE_MISSING" };
+      if (quantities.length > 1)
+        return {
+          reason: "RETAIL_QUANTITY_COUNT",
+          matchCount: boundedCount(quantities.length),
+        };
+      const quantity = quantities[0];
+      if (quantity && !current(quantity))
+        return { reason: "RETAIL_QUANTITY_NOT_CURRENT" };
       if (
-        !values.length ||
-        quantities.length > 1 ||
-        quantities.some(
-          (node) =>
-            !current(node) ||
-            !/^(?:(?:Qty|Quantity)\s*:\s*)?[1-9]\d*$/i.test(text(node)),
-        )
+        quantity &&
+        !/^(?:(?:Qty|Quantity)\s*:\s*)?[1-9]\d*$/i.test(text(quantity))
       )
-        return null;
+        return { reason: "RETAIL_QUANTITY_FORMAT" };
       return {
         name: text(title),
         href: title.getAttribute("href") ?? "",
@@ -134,29 +180,66 @@ export async function verifyResilientRetailItems(
           : 1,
       };
     });
+  }, MAX_RETAIL_ROWS);
+
+  if (!proof)
+    throw resilientRetailFailure({
+      stage: "retail-comparison",
+      reason: "RETAIL_PROOF_MISSING",
+    });
+  if (!Array.isArray(proof))
+    throw resilientRetailFailure({
+      stage: "retail-dom",
+      reason: proof.reason,
+      containerCount: proof.containerCount,
+    });
+
+  const counts = {
+    rowCount: proof.length <= MAX_RETAIL_ROWS ? proof.length : undefined,
+    itemCount: items.length <= MAX_RETAIL_ROWS ? items.length : undefined,
+  };
+  const reject = (reason: RetailComparisonReason, rowIndex?: number): never => {
+    throw resilientRetailFailure({
+      stage: "retail-comparison",
+      reason,
+      rowIndex,
+      ...counts,
+    });
+  };
+  if (!items.length) reject("RETAIL_ITEMS_EMPTY");
+  if (proof.length !== items.length) reject("RETAIL_ITEM_COUNT_MISMATCH");
+
+  // A later DOM row rejection must not mask an earlier row comparison failure.
+  proof.forEach((row, index): void => {
+    const rowIndex = index < MAX_RETAIL_ROWS ? index : undefined;
+    if (!row) return reject("RETAIL_ROW_INVALID", rowIndex);
+    if ("reason" in row)
+      throw resilientRetailFailure({
+        stage: "retail-dom",
+        reason: row.reason,
+        matchCount: row.matchCount,
+        rowIndex,
+        ...counts,
+      });
+    const link = amazonUrl(row.href, page.url());
+    const item = items[index];
+    if (!link) return reject("RETAIL_PRODUCT_URL_UNSAFE", rowIndex);
+    if (!/^\/(?:dp|gp\/product)\/[A-Z0-9]{10}(?:\/|$)/.test(link.pathname))
+      return reject("RETAIL_PRODUCT_PATH_INVALID", rowIndex);
+    if (extractAsinFromUrl(link.href) !== item.asin)
+      return reject("RETAIL_ASIN_MISMATCH", rowIndex);
+    if (row.name !== item.name) return reject("RETAIL_NAME_MISMATCH", rowIndex);
+    if (!Number.isSafeInteger(row.quantity))
+      return reject("RETAIL_QUANTITY_UNSAFE", rowIndex);
+    if (row.quantity !== item.quantity)
+      return reject("RETAIL_QUANTITY_MISMATCH", rowIndex);
+    if (
+      row.values.some(
+        (value) =>
+          parseHeaderTotalText("Total " + value)?.amount !==
+          item.unitPrice.amount,
+      )
+    )
+      return reject("RETAIL_PRICE_MISMATCH", rowIndex);
   });
-  if (
-    !proof ||
-    !items.length ||
-    proof.length !== items.length ||
-    proof.some((row, index) => {
-      if (!row) return true;
-      const link = amazonUrl(row.href, page.url());
-      const item = items[index];
-      return (
-        !link ||
-        !/^\/(?:dp|gp\/product)\/[A-Z0-9]{10}(?:\/|$)/.test(link.pathname) ||
-        extractAsinFromUrl(link.href) !== item.asin ||
-        row.name !== item.name ||
-        !Number.isSafeInteger(row.quantity) ||
-        row.quantity !== item.quantity ||
-        row.values.some(
-          (value) =>
-            parseHeaderTotalText("Total " + value)?.amount !==
-            item.unitPrice.amount,
-        )
-      );
-    })
-  )
-    throw new ResilientExportError("SYSTEMIC_FAILURE");
 }
