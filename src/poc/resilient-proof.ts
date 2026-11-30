@@ -52,13 +52,48 @@ export const COVERAGE_ENDS = [
   "YEAR_COUNT",
   "EMPTY_YEAR",
 ] as const;
+export type DiscoveryFilter = "last30" | `year-${number}`;
+
+export function currentAmazonDate(): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(Date.now());
+  const { year, month, day } = Object.fromEntries(
+    parts.map(({ type, value }) => [type, value]),
+  );
+  return [year, month, day].join("-");
+}
+
+// Only the current, same-year rolling window is within the observed
+// interior of the recent filter. Historical ranges require year coverage.
+export function discoveryFilterForWindow(
+  startDate: string,
+  endDate: string,
+  discoveryDate: string,
+): DiscoveryFilter {
+  const firstDay = new Date(discoveryDate + "T00:00:00Z");
+  firstDay.setUTCDate(firstDay.getUTCDate() - 13);
+  if (
+    endDate === discoveryDate &&
+    startDate.slice(0, 4) === endDate.slice(0, 4) &&
+    startDate === firstDay.toISOString().slice(0, 10)
+  )
+    return "last30";
+  return `year-${Number(startDate.slice(0, 4))}`;
+}
+
 export type ListCursor = { kind: "page" | "startIndex"; value: number };
 export interface DiscoveryCoverage {
+  filter: DiscoveryFilter;
+  discoveryDate: string;
   termination: (typeof COVERAGE_ENDS)[number];
   pagesScanned: number;
   pageLimit: 20;
   orderLimit: number;
-  declaredYearCount: number | null;
+  declaredCount: number | null;
   pages: Array<{ page: number; records: number; cursor: ListCursor | null }>;
   observedCount: number;
   outsideWindowCount: number;

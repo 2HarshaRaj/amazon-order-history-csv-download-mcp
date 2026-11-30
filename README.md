@@ -879,13 +879,14 @@ background service. To delete evidence sooner, stop the exporter, open the
 `failure-<timestamp>-<UUID>.json` / `.json.tmp` files. Leave the sibling
 `browser-data` profile intact.
 
-### Opt-in resilient Amazon.in export (contract version 1, Issue #33)
+### Opt-in resilient Amazon.in export (contract version 2, Issue #33)
 
 The existing `export:poc` command defaults to strict all-or-nothing JSON. The
 resilient producer uses a separate envelope and is designed for the dependent
 [PAL Issue #306](https://github.com/2HarshaRaj/personal-automation-library/issues/306).
-PAL must pin the reviewed version, bind the invocation, and validate the entire
-envelope before creating a legacy-shaped input from verified orders. This
+PAL must pin version 2, bind the invocation, and validate the entire envelope
+before creating a legacy-shaped input from verified orders. Reject version 1
+because it used different coverage fields and cursor semantics. This
 repository does not implement PAL state, retries, synchronization or manual
 resolution.
 
@@ -927,88 +928,83 @@ Treat missing, conflicting, or unknown exit/status evidence as fatal.
 
 #### Discovery and historical retry
 
-Version 1 enumerates the selected Amazon.in year. It does not terminate at an
-old card or infer coverage from the number of successful orders. The year
-filter and the cursor must survive every list navigation. A single owned
-Next action must advance `page` by one or `startIndex` by ten, with ten observed
-records before any offset advance. The same cursor scheme must be used
-throughout. Enabled Next with a missing link, a skipped or repeated position,
-unsafe routes, contradictory page evidence and unresolved list facts fail
-globally. Each scanned card must have one current owning header with a unique
-ID and date in the selected year. Repeated identities, even agreeing ones,
-fail this stronger mode. The existing, independently proven service
-exclusions still apply. Wallet, flight and Alexa+ exclusions count in the
-envelope only when their dates are inside the requested window.
+The producer records the date at the start of the invocation in
+`Asia/Kolkata` as `coverage.discoveryDate`. If the requested dates are
+exactly that date and the preceding 13 calendar days, all in one calendar
+year, it enumerates Amazon.in’s **Last 30 days** filter (`last30`). PAL
+must capture its expected India date at invocation and reject a mismatched
+discovery date. The producer also refuses recent coverage if India’s date
+changes during discovery. Every other same-year request uses the calendar
+year filter (`year-YYYY`) for the requested dates.
 
-There are three positive terminal proofs:
+The bounded read-only inspection found matching records for one same-year
+14-day window in the recent, three-month and year listings. It confirmed
+that the recent filter included merchandise, Amazon Now, vouchers, wallet
+funding and flights. Exact trailing-period cutoffs, other accounts and
+cross-year rolling coverage remain unverified. Version 2 refuses cross-year
+requests with `ARGUMENT_INVALID`. A caller can split such a window into
+separate same-year requests at December 31 and January 1 and use each result
+only for its independently proven dates.
 
-- `DISABLED_NEXT` means one visible pagination control declares a disabled
-  terminal Next without another action.
-- `YEAR_COUNT` means a selected `#time-filter` and owned `.num-orders` English
-  year count agree exactly with every unique record observed and there is no
-  Next action.
-- `EMPTY_YEAR` means a proven zero count for the chosen year with no records
-  and no enabled Next action.
+Last 30 days requires all of the following on every request:
 
-Any displayed year count must remain consistent and reconcile with the final
-observed count, including service exclusions and out-of-window records.
+- Each list navigation must preserve `timeFilter=last30` in the URL. The
+  native `#time-filter` selector must have a single selected `last30`
+  option labeled “Last 30 days”, including when the styled control hides
+  the native select.
+- The visible “N orders placed in” count sharing the filter’s control must
+  agree across pages and reconcile with all unique owned cards, including
+  records outside the requested dates and independently excluded services.
+- Each pager must identify the displayed page. Follow every owned Next
+  link until one visible pager declares Next disabled, with no enabled
+  Next action or later numbered page. The count alone cannot establish the
+  end. This applies to one-page and zero-record results. If that UI omits
+  terminal evidence, the request fails with `DISCOVERY_UNPROVEN`.
+
+For the calendar-year filter, `DISABLED_NEXT` is explicit terminal proof.
+If the year pager is absent, `YEAR_COUNT` is accepted with a count owned by
+the selected year filter and exactly that many unique cards. `EMPTY_YEAR`
+requires a filter-bound zero count, no records and no enabled Next action.
+If a year count is present, it must agree across pages and reconcile with
+all cards. A calendar-year result can still fail on an unrelated card whose
+owned identity, original purchase date or other required list facts cannot
+be proved.
+
+Both strategies completely traverse their chosen filter before returning
+detail candidates. Neither stops on an old card or assumes chronological
+order. The first URL uses no cursor or `page=0`. A displayed page 2 uses
+`page=1`, and each owned Next advances by one. The calendar-year strategy
+also retains support for consistent `startIndex` offsets advancing by ten
+after a page with ten records. Enabled Next with no link, a skipped or
+repeated position, contradictory displayed ordinals, changed filters,
+duplicate identities and unsafe routes fail globally. Exact inclusive
+requested dates determine which orders and verified exclusions reach the
+envelope. Every scanned card must have independently verified owned identity
+and purchase date. A “Subscription charged on” date alone is insufficient.
+Such a card blocks discovery if encountered until its original date can be
+verified. It is counted as neither an exclusion nor an out-of-window record.
+
 Traversal allows up to 20 pages and 100 observed cards per page. An enabled
-Next after page 20 is fatal. More than the requested selected ceiling is fatal.
-Exactly 50 selected records is always fatal, even with a proven end and even
-if few would verify. At a lower requested ceiling, exactly that many selected
-records can complete only after positive end proof.
+Next after page 20 is fatal. More than the requested selected ceiling is
+fatal. Exactly 50 selected records is always fatal, including when few
+would verify. At a lower requested ceiling, exactly that many selected
+records can complete only with positive end proof. There is no automatic
+fallback from an unproven recent result. A batch can still exceed the page
+bound using either source.
 
 For a historical pending identity, request the original date as both start
-and end, then match the exact returned ID and date. Wider same-year chunks are
-supported when they fit the selected ceiling. Split windows at December 31
-and January 1 without skipping dates. Shorter same-year windows can reduce the
-selected count. A year that cannot be fully enumerated within the page bound
-remains unproven even with a one-day window. An absent or unresolved identity
-never resolves pending work automatically.
+and end and match the returned exact ID and date. Split wider same-year
+chunks to reduce selected counts. Each batch still needs proof of full-year
+enumeration. An absent or unresolved identity remains pending.
 
-#### Operational boundary and evidence needed for a smaller scan
-
-The 20-page year-wide requirement can block unattended catch-up for a busy
-account even when every requested order fits on the first page. At ten cards
-per page, a year with more than 200 displayed records exceeds that bound.
-The same limit applies to a single historical date. An older card can also
-abort discovery if its identity, date, required list facts, or service
-classification cannot be proved. Out-of-window purchase details are never
-opened to extract items. Splitting dates within a year reduces the number of
-selected orders but does not reduce the year-wide discovery work.
-
-The buyer-order URL builder emits year and trailing-month filters. Its
-start/end date parameters are not encoded into the URL, and the repository's
-offline fixtures do not establish the live range or category coverage of a
-trailing-month filter. The existing newest-first cutoff is an assumption,
-and the resilient fixtures put an in-window order after an older card. A
-year count or a pagination offset cannot establish a date boundary.
-
-A supported server-side date filter, or a documented rolling filter that
-provably contains the whole requested window, could reduce the scan. It
-would still need positive end evidence for the filtered result set. A
-cutoff could work only with an authoritative global ordering by purchase
-date and stable pagination, including equal-date records. Observed order on
-a few pages is insufficient. An exact-ID search could support separately
-specified positive retries if it proves the original ID and date. An absent
-search result cannot prove date coverage or resolve a pending order.
-
-Before changing the v1 proof, the minimum owner-approved, list-only inspection
-would establish the following:
-
-- The actual buyer-side controls and public route keys for a recent window
-  and a historical date, with the selected range still present on subsequent
-  pages. Record the purchase-date boundary semantics and local date basis.
-- Whether one result set covers ordinary, Now, digital and service records,
-  including same-day entries across a page boundary. Compare a small bounded
-  sample against an independently enumerated list, keeping identities local.
-- A count bound to the filter, an explicit terminal pager, or authoritative
-  ordering and cursor semantics that prove where an early stop is complete.
-  Record how empty results, equal dates and changing pages are represented.
-
-Share only the public control and route shapes, counts and agreement checks.
-The current code and synthetic evidence establish no narrower coverage
-contract, so version 1 retains whole-year proof and its current limits.
+Exact-ID search is a separate follow-up. The observed positive result markup
+used an owned details link carrying the exact ID beside a matching date.
+It did not expose the full visible ID or ordinary history card structure,
+and Amazon Now could show several same-ID actions. A future lookup contract
+should bind the stored ID and original date, require an owned, unambiguous
+allowlisted detail route with exact identity, and run the existing per-order
+validation before returning verified facts. Missing, conflicting and
+unsupported results remain pending. Search cannot establish list coverage.
 
 #### Exact envelope shape
 
@@ -1018,11 +1014,11 @@ is `src/poc/resilient-contract.ts`.
 
 | Field | Contract |
 | --- | --- |
-| `kind`, `schemaVersion` | Exactly `"amazon-in-resilient-export"` and `1`. |
+| `kind`, `schemaVersion` | Exactly `"amazon-in-resilient-export"` and `2`. |
 | `batchId`, `disposition` | The invocation UUID v4 and either `"complete"` or `"partial"`, matching exit. |
 | `window` | Exactly `{startDate, endDate}`, bound to the invocation. |
-| `coverage` | `{termination, pagesScanned, pageLimit, orderLimit, pages, declaredYearCount, observedCount, outsideWindowCount}`. `pageLimit` is 20 and `orderLimit` matches the invocation. `declaredYearCount` is an observed nonnegative integer or `null`. |
-| `coverage.pages[]` | Sequential `{page, records, cursor}`, beginning at page 1 with a null cursor. Later cursors are `{kind: "page" \| "startIndex", value: integer}`. Page cursors equal the page number. Offset cursors equal ten times the zero-based page position. `records` counts unique cards on that page. Zero records are allowed only for the single `EMPTY_YEAR` page. |
+| `coverage` | Exactly `{filter, discoveryDate, termination, pagesScanned, pageLimit, orderLimit, pages, declaredCount, observedCount, outsideWindowCount}`. `filter` is `"last30"` or the exact `"year-YYYY"` bound to the window. `discoveryDate` is the invocation’s expected India date, formatted as `YYYY-MM-DD`. `pageLimit` is 20 and `orderLimit` matches the invocation. `declaredCount` is a nonnegative integer or `null`. Last 30 days requires a declared count and `DISABLED_NEXT`. |
+| `coverage.pages[]` | Sequential `{page, records, cursor}` beginning at displayed page 1 with a null cursor, including when the first URL explicitly has `page=0`. Later cursors are `{kind: "page" \| "startIndex", value: integer}`. Page cursors equal the displayed page number minus one. Only the year filter allows offset cursors, which equal ten times that position. `records` counts unique owned cards. A zero-record page is allowed only for a proven empty filter with one page, `declaredCount: 0`, and the filter’s required terminal proof. |
 | `selected[]` | Exactly `{orderId, orderDate}` for each in-window selected purchase, at most 49. IDs are canonical numeric Amazon IDs or UUIDs as read from Amazon. |
 | `exclusions[]` | Exactly `{orderId, orderDate, reason}`. Reasons are `WALLET_FUNDING`, `ALEXA_PLUS_UPGRADE`, and `FLIGHT_BOOKING`. The Alexa+ entry uses the recognized D01 identity and is limited to one. |
 | `outcomes[]` | Exactly one of `{orderId, orderDate, status: "verified", order}` or `{orderId, orderDate, status: "unresolved", scope: "order", reason}` per selected identity. |
@@ -1054,7 +1050,7 @@ path is /gp/your-account/order-details. The Now paths are
 `amazon-now-verified-line-total-only`, subject to its existing shape rules.
 Adjustments use `order-detail-summary` or `amazon-now-bill-summary`.
 
-Version 1 positively corroborates the modern conventional purchased-item
+Version 2 positively corroborates the modern conventional purchased-item
 layout and each owned INR price. Legacy generic item/invoice fallbacks remain
 in strict mode. Unproven alternative normal item layouts fail globally in this
 version. The existing verified ordinary cancellation and Amazon Now monetary
@@ -1073,7 +1069,7 @@ the unresolved set stay outside that consumer.
 | Order | `HFC_VOUCHER_UNSUPPORTED` | Owned Google Play voucher and exact same-order HFC route reach the verified transaction-details presentation. Purchase facts remain unsupported. |
 | Order | `NOW_CANCELLATION_UNSUPPORTED` | Owned full cancellation reaches same-order Now tracking with a matching rendered identity and cancellation evidence. |
 | Order | `TOTAL_MISMATCH` | The existing per-order validator rejects reconciliation of returned, separately read facts. The same error from an extractor is fatal. |
-| Fatal | `ARGUMENT_INVALID` | Invalid CLI request, including version 1 cross-year requests or output binding. |
+| Fatal | `ARGUMENT_INVALID` | Invalid CLI request, including version 2 cross-year requests or output binding. |
 | Fatal | `AUTHENTICATION_REQUIRED` | Sign-in, an access challenge, or rejected authentication. |
 | Fatal | `DISCOVERY_UNPROVEN` | Missing or conflicting list facts or incomplete/ambiguous enumeration. |
 | Fatal | `ORDER_CAP_REACHED`, `PAGE_CAP_REACHED` | The positive coverage conditions could not be met within their bounds. |
@@ -1087,14 +1083,15 @@ the unresolved set stay outside that consumer.
 ```json
 {
   "kind": "amazon-in-resilient-export",
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "batchId": "01234567-89ab-4cde-8f01-234567890abc",
   "disposition": "complete",
   "window": {"startDate": "2026-09-02", "endDate": "2026-09-03"},
   "coverage": {
+    "filter": "year-2026", "discoveryDate": "2026-09-15",
     "termination": "EMPTY_YEAR", "pagesScanned": 1, "pageLimit": 20, "orderLimit": 50,
     "pages": [{"page": 1, "records": 0, "cursor": null}],
-    "declaredYearCount": 0, "observedCount": 0, "outsideWindowCount": 0
+    "declaredCount": 0, "observedCount": 0, "outsideWindowCount": 0
   },
   "selected": [],
   "exclusions": [],
@@ -1108,14 +1105,15 @@ the unresolved set stay outside that consumer.
 ```json
 {
   "kind": "amazon-in-resilient-export",
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "batchId": "01234567-89ab-4cde-8f01-234567890abd",
   "disposition": "partial",
-  "window": {"startDate": "2026-09-02", "endDate": "2026-09-03"},
+  "window": {"startDate": "2026-09-02", "endDate": "2026-09-15"},
   "coverage": {
+    "filter": "last30", "discoveryDate": "2026-09-15",
     "termination": "DISABLED_NEXT", "pagesScanned": 2, "pageLimit": 20, "orderLimit": 50,
-    "pages": [{"page": 1, "records": 2, "cursor": null}, {"page": 2, "records": 2, "cursor": {"kind": "page", "value": 2}}],
-    "declaredYearCount": 4, "observedCount": 4, "outsideWindowCount": 1
+    "pages": [{"page": 1, "records": 2, "cursor": null}, {"page": 2, "records": 2, "cursor": {"kind": "page", "value": 1}}],
+    "declaredCount": 4, "observedCount": 4, "outsideWindowCount": 1
   },
   "selected": [
     {"orderId": "111-0000000-0000001", "orderDate": "2026-09-03"},
@@ -1130,7 +1128,7 @@ the unresolved set stay outside that consumer.
       "order": {
         "orderId": "111-0000000-0000001", "orderDate": "2026-09-03", "orderTotal": 10, "currency": "INR",
         "orderUrl": "https://www.amazon.in/gp/your-account/order-details?orderID=111-0000000-0000001",
-        "extractedAt": "2026-09-04T00:00:00.000Z",
+        "extractedAt": "2026-09-15T00:00:00.000Z",
         "items": [{"lineIndex": 0, "asin": "B000000001", "productName": "Invented item", "quantity": 1, "unitPrice": 10, "itemTotal": 10, "currency": "INR", "extractionSource": "order-detail"}],
         "adjustments": []
       }

@@ -10,6 +10,7 @@ import {
 } from "../../src/poc/export-json";
 import { FLIGHT_SERVICE_ASIN } from "../../src/poc/flight-booking";
 import { ALEXA_UPGRADE } from "../../src/poc/digital-upgrade";
+import * as discoveryProof from "../../src/poc/resilient-proof";
 import {
   closeBrowser,
   closeResilientBrowser,
@@ -68,6 +69,24 @@ const count = (n: number): string =>
   n +
   (n === 1 ? " order" : " orders") +
   ' placed in</span><select id="time-filter"><option selected value="year-2026">2026</option></select>';
+const recentWindow = { startDate: "2026-09-07", endDate: "2026-09-20" };
+const recentCount = (n: number): string =>
+  "<div><span>" +
+  n +
+  (n === 1 ? " order" : " orders") +
+  " placed in</span>" +
+  '<div><select id="time-filter" style="display:none"><option selected value="last30">Last 30 days</option>' +
+  '<option value="year-2026">2026</option></select></div></div>';
+const recentPager = (page: number, nextCursor?: number): string =>
+  '<ul class="a-pagination"><li class="a-selected">' +
+  page +
+  "</li>" +
+  (nextCursor === undefined
+    ? '<li class="a-last a-disabled">Next</li>'
+    : '<li class="a-last"><a href="?timeFilter=last30&amp;page=' +
+      nextCursor +
+      '">Next</a></li>') +
+  "</ul>";
 const hfcPath = (n: number): string =>
   "/pay/transaction-details?orderId=" +
   id(n) +
@@ -218,7 +237,7 @@ testBrowser("resilient producer with offline Chromium", () => {
                 card(2, 1) +
                 wallet(5) +
                 wallet(6, 1) +
-                next(2),
+                next(1),
             };
       if (url.pathname === "/pay/transaction-details")
         return { html: "<h2>Transaction details</h2>" };
@@ -261,16 +280,18 @@ testBrowser("resilient producer with offline Chromium", () => {
       }),
     ]);
     expect(result.coverage).toEqual({
+      filter: "year-2026",
+      discoveryDate: discoveryProof.currentAmazonDate(),
       termination: "DISABLED_NEXT",
       pagesScanned: 2,
       pageLimit: 20,
       orderLimit: 3,
-      declaredYearCount: 6,
+      declaredCount: 6,
       observedCount: 6,
       outsideWindowCount: 2,
       pages: [
         { page: 1, records: 4, cursor: null },
-        { page: 2, records: 2, cursor: { kind: "page", value: 2 } },
+        { page: 2, records: 2, cursor: { kind: "page", value: 1 } },
       ],
     });
     expect(result.exclusions).toEqual([
@@ -292,6 +313,247 @@ testBrowser("resilient producer with offline Chromium", () => {
     ).toBe(false);
     expect(JSON.stringify(result)).not.toContain("idempotencyId");
   }, 25000);
+
+  test("last30 walks the full filter before selecting exact dates and keeps proven exclusions", async () => {
+    jest
+      .spyOn(discoveryProof, "currentAmazonDate")
+      .mockReturnValue(recentWindow.endDate);
+    respond = (url) => {
+      if (isDetails(url)) return conventional(url);
+      const cursor = url.searchParams.get("page");
+      return cursor === "1"
+        ? {
+            html: recentCount(4) + wallet(4, 7) + card(3, 20) + recentPager(2),
+          }
+        : {
+            html:
+              '<script>history.replaceState(null, "", "?timeFilter=last30&page=0")</script>' +
+              recentCount(4) +
+              card(1, 7) +
+              card(2, 6) +
+              recentPager(1, 1),
+          };
+    };
+    const testRun = run(recentWindow);
+    const result = await testRun.promise;
+    expect(result.coverage).toEqual({
+      filter: "last30",
+      discoveryDate: "2026-09-20",
+      termination: "DISABLED_NEXT",
+      pageLimit: 20,
+      pagesScanned: 2,
+      orderLimit: 50,
+      declaredCount: 4,
+      observedCount: 4,
+      outsideWindowCount: 1,
+      pages: [
+        { page: 1, records: 2, cursor: null },
+        { page: 2, records: 2, cursor: { kind: "page", value: 1 } },
+      ],
+    });
+    expect(result.selected).toEqual([
+      { orderId: id(1), orderDate: "2026-09-07" },
+      { orderId: id(3), orderDate: "2026-09-20" },
+    ]);
+    expect(result.exclusions).toEqual([
+      {
+        orderId: id(4),
+        orderDate: "2026-09-07",
+        reason: "WALLET_FUNDING",
+      },
+    ]);
+    expect(
+      requests.filter(isList).map((url) => url.searchParams.get("timeFilter")),
+    ).toEqual(["last30", "last30"]);
+    expect(
+      requests.map((url) =>
+        isList(url)
+          ? url.searchParams.get("page")
+          : url.searchParams.get("orderID"),
+      ),
+    ).toEqual([null, "1", id(1), id(3)]);
+    expect(testRun.write).toHaveBeenCalledTimes(1);
+  }, 20000);
+
+  test.each([
+    [
+      "missing native filter",
+      recentCount(1).replace("time-filter", "unrelated") +
+        card(1, 7) +
+        recentPager(1),
+    ],
+    [
+      "mismatched filter selection",
+      recentCount(1).replace('value="last30"', 'value="year-2026"') +
+        card(1, 7) +
+        recentPager(1),
+    ],
+    [
+      "mislabeled last30 option",
+      recentCount(1).replace("Last 30 days", "Past 3 months") +
+        card(1, 7) +
+        recentPager(1),
+    ],
+    [
+      "missing count",
+      recentCount(1).replace("1 order placed in", "Orders placed in") +
+        card(1, 7) +
+        recentPager(1),
+    ],
+    [
+      "unowned count",
+      recentCount(1).replace("1 order placed in", "") +
+        "<p>1 order placed in</p>" +
+        card(1, 7) +
+        recentPager(1),
+    ],
+    ["unreconciled count", recentCount(2) + card(1, 7) + recentPager(1)],
+    [
+      "equal count without explicit terminal pager",
+      recentCount(1) + card(1, 7),
+    ],
+    ["zero count without explicit terminal pager", recentCount(0)],
+    [
+      "terminal with a visible higher page",
+      recentCount(1) +
+        card(1, 7) +
+        recentPager(1).replace("</ul>", "<li>2</li></ul>"),
+    ],
+    [
+      "contradictory selected page",
+      recentCount(1) + card(1, 7) + recentPager(2),
+    ],
+    ["missing selected page", recentCount(1) + card(1, 7) + end],
+    [
+      "Next switches the URL filter",
+      recentCount(2) +
+        card(1, 7) +
+        recentPager(1, 1).replace("timeFilter=last30", "timeFilter=year-2026"),
+    ],
+    [
+      "Next uses an unverified offset",
+      recentCount(2) +
+        card(1, 7) +
+        recentPager(1, 1).replace("page=1", "startIndex=10"),
+    ],
+    ["Next skips a page", recentCount(2) + card(1, 7) + recentPager(1, 2)],
+    [
+      "charge date without a purchase date",
+      recentCount(1) +
+        card(1, 7).replace("Order placed", "Subscription charged on") +
+        recentPager(1),
+    ],
+  ])(
+    "refuses recent discovery with %s",
+    async (_scenario, html) => {
+      jest
+        .spyOn(discoveryProof, "currentAmazonDate")
+        .mockReturnValue(recentWindow.endDate);
+      respond = () => ({ html });
+      const testRun = run(recentWindow);
+      await expect(testRun.promise).rejects.toMatchObject({
+        reason: "DISCOVERY_UNPROVEN",
+      });
+      expect(testRun.write).not.toHaveBeenCalled();
+      expect(requests.filter(isList)).toHaveLength(1);
+      expect(requests.some(isDetails)).toBe(false);
+    },
+    12000,
+  );
+
+  test.each([
+    ["repeat cursor", recentCount(3) + card(2, 8) + recentPager(2, 1)],
+    ["repeat identity", recentCount(3) + card(1, 7) + recentPager(2, 2)],
+    [
+      "changed selector",
+      recentCount(2).replace('value="last30"', 'value="year-2026"') +
+        card(2, 8) +
+        recentPager(2),
+    ],
+    ["changed count", recentCount(2) + card(2, 8) + recentPager(2)],
+  ])(
+    "refuses recent discovery after a valid first page with %s",
+    async (_scenario, html) => {
+      jest
+        .spyOn(discoveryProof, "currentAmazonDate")
+        .mockReturnValue(recentWindow.endDate);
+      respond = (url) =>
+        url.searchParams.has("page")
+          ? { html }
+          : {
+              html: recentCount(3) + card(1, 7) + recentPager(1, 1),
+            };
+      const testRun = run(recentWindow);
+      await expect(testRun.promise).rejects.toMatchObject({
+        reason: "DISCOVERY_UNPROVEN",
+      });
+      expect(testRun.write).not.toHaveBeenCalled();
+      expect(requests.filter(isList)).toHaveLength(2);
+      expect(requests.some(isDetails)).toBe(false);
+    },
+    12000,
+  );
+
+  test("refuses a terminal page before a numbered page advertised earlier", async () => {
+    jest
+      .spyOn(discoveryProof, "currentAmazonDate")
+      .mockReturnValue(recentWindow.endDate);
+    respond = (url) =>
+      url.searchParams.has("page")
+        ? {
+            html: recentCount(2) + card(2, 8) + recentPager(2),
+          }
+        : {
+            html:
+              recentCount(2) +
+              card(1, 7) +
+              recentPager(1, 1).replace("</ul>", "<li>3</li></ul>"),
+          };
+    const testRun = run(recentWindow);
+    await expect(testRun.promise).rejects.toMatchObject({
+      reason: "DISCOVERY_UNPROVEN",
+    });
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(requests.some(isDetails)).toBe(false);
+  });
+
+  test("an explicit recent zero result can complete with proof of its end", async () => {
+    jest
+      .spyOn(discoveryProof, "currentAmazonDate")
+      .mockReturnValue(recentWindow.endDate);
+    respond = () => ({
+      html:
+        recentCount(0) +
+        recentPager(1).replace(
+          'class="a-last a-disabled"',
+          'class="a-last" aria-disabled="true"',
+        ),
+    });
+    await expect(run(recentWindow).promise).resolves.toMatchObject({
+      disposition: "complete",
+      selected: [],
+      coverage: {
+        filter: "last30",
+        termination: "DISABLED_NEXT",
+        declaredCount: 0,
+        pagesScanned: 1,
+      },
+    });
+  });
+
+  test("does not publish recent coverage if the India date changes during discovery", async () => {
+    jest
+      .spyOn(discoveryProof, "currentAmazonDate")
+      .mockReturnValueOnce(recentWindow.endDate)
+      .mockReturnValue("2026-09-21");
+    respond = () => ({ html: recentCount(1) + card(1, 7) + recentPager(1) });
+    const testRun = run(recentWindow);
+    await expect(testRun.promise).rejects.toMatchObject({
+      reason: "DISCOVERY_UNPROVEN",
+    });
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(requests.some(isDetails)).toBe(false);
+  });
 
   test("independent zero year count and a historical day are distinct proven complete results", async () => {
     respond = () => ({ html: count(0) });
@@ -339,16 +601,17 @@ testBrowser("resilient producer with offline Chromium", () => {
       count(1).replace("year-2026", "year-2025") + card(1),
       "DISCOVERY_UNPROVEN",
     ],
-    ["skip a page", card(1) + next(3), "DISCOVERY_UNPROVEN"],
+    ["skip a page", card(1) + next(2), "DISCOVERY_UNPROVEN"],
+    ["repeat the first page", card(1) + next(0), "DISCOVERY_UNPROVEN"],
     [
       "offset skipping records",
-      card(1) + next(2).replace("page=2", "startIndex=10"),
+      card(1) + next(1).replace("page=1", "startIndex=10"),
       "DISCOVERY_UNPROVEN",
     ],
     [
       "unsafe Next",
       card(1) +
-        next(2).replace(
+        next(1).replace(
           "?timeFilter",
           "https://example.invalid/your-orders/orders?timeFilter",
         ),
@@ -389,6 +652,14 @@ testBrowser("resilient producer with offline Chromium", () => {
       "DISCOVERY_UNPROVEN",
     ],
     [
+      "a subscription charge date is not an order placement date",
+      count(2) +
+        card(1) +
+        card(2, 1).replace("Order placed", "Subscription charged on") +
+        end,
+      "DISCOVERY_UNPROVEN",
+    ],
+    [
       "an older unrelated card has unsupported list-total facts",
       card(1) + card(2, 1, "", "", "Total unavailable") + end,
       "DISCOVERY_UNPROVEN",
@@ -414,8 +685,11 @@ testBrowser("resilient producer with offline Chromium", () => {
     "rejects the page ceiling even when the first page is dated on day %i",
     async (firstDay) => {
       respond = (url) => {
-        const page = Number(url.searchParams.get("page") ?? "1");
-        return { html: card(page, page === 1 ? firstDay : 1) + next(page + 1) };
+        const cursor = Number(url.searchParams.get("page") ?? "0");
+        return {
+          html:
+            card(cursor + 1, cursor === 0 ? firstDay : 1) + next(cursor + 1),
+        };
       };
       const testRun = run();
       await expect(testRun.promise).rejects.toMatchObject({

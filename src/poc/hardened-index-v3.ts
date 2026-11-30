@@ -18,7 +18,7 @@ import { extractDetailOrderTotal, extractHeaderOrderTotal } from "./order-total"
 import { discoverNowLink, extractNowOrder } from "./amazon-now";
 import { rejectConflictingDetailIdentity, verifyResilientRetailItems } from "./resilient-retail";
 import { advanceList, type Cursor, isHfcUrl, listCursor, readCardEvidence, readPageEvidence } from "./resilient-discovery";
-import { amazonUrl, type CoveredExclusion, type DiscoveryCoverage, hasOrderIdentity, isChallengeUrl, MAX_RESILIENT_ORDERS, MAX_RESILIENT_PAGES, ResilientExportError, UnresolvedOrderError, withNavigationProof } from "./resilient-proof";
+import { amazonUrl, type CoveredExclusion, currentAmazonDate, type DiscoveryCoverage, discoveryFilterForWindow, hasOrderIdentity, isChallengeUrl, MAX_RESILIENT_ORDERS, MAX_RESILIENT_PAGES, ResilientExportError, UnresolvedOrderError, withNavigationProof } from "./resilient-proof";
 import { recordWalletCardDiagnostic } from "./wallet-card-diagnostics";
 import { classifyWalletFundingCard } from "./wallet-card-classification";
 import { listedOrderId } from "./order-identifiers";
@@ -384,7 +384,7 @@ interface OrderPageSelection {
   maxOrders: number;
   previousOrders?: MinimalOrder[];
   cardKinds?: Map<string, ListedCardKind>;
-  proof?: { year: number; seen: Set<string>; exclusions: CoveredExclusion[] };
+  proof?: { year?: number; seen: Set<string>; exclusions: CoveredExclusion[] };
 }
 
 function assertMatchingListedFacts(
@@ -499,7 +499,8 @@ async function readCurrentOrderPage(
     const proof = selection?.proof;
     const cardEvidence = proof && await readCardEvidence(card, orderId, ORDER_CARD_SELECTOR);
     if (proof && cardEvidence) {
-      if (proof.seen.has(orderId.toLowerCase()) || Math.trunc(orderDateKey / 10000) !== proof.year ||
+      if (proof.seen.has(orderId.toLowerCase()) ||
+          (proof.year !== undefined && Math.trunc(orderDateKey / 10000) !== proof.year) ||
           parseOrderIdFromText(cardEvidence.header) !== orderId ||
           parseOrderDateFromText(cardEvidence.header) !== orderDateKey) unresolved();
       proof.seen.add(orderId.toLowerCase());
@@ -855,13 +856,13 @@ export async function listOrders(
   };
 }
 
-/** Resilient discovery scans to verified year end. An observed old card
- * cannot prove the order of unvisited pages. */
+/** Enumerate the entire selected filter before returning any detail candidates. */
 export async function listOrdersWithCoverage(
   startDate: string,
   endDate: string,
   maxOrders: number,
   diagnostics: FailureDiagnostics,
+  discoveryDate = currentAmazonDate(),
 ): Promise<{
   orders: ListedOrder[];
   exclusions: CoveredExclusion[];
@@ -870,66 +871,152 @@ export async function listOrdersWithCoverage(
   const startKey = parseInputDate(startDate);
   const endKey = parseInputDate(endDate);
   const year = Math.trunc(startKey / 10000);
-  if (startKey > endKey || Math.trunc(endKey / 10000) !== year ||
-      !Number.isInteger(maxOrders) || maxOrders < 1 || maxOrders > MAX_RESILIENT_ORDERS)
+  if (
+    startKey > endKey ||
+    Math.trunc(endKey / 10000) !== year ||
+    !Number.isInteger(maxOrders) ||
+    maxOrders < 1 ||
+    maxOrders > MAX_RESILIENT_ORDERS
+  )
     throw new ResilientExportError("ARGUMENT_INVALID");
 
-  const proof = { year, seen: new Set<string>(), exclusions: [] as CoveredExclusion[] };
+  const filter = discoveryFilterForWindow(startDate, endDate, discoveryDate);
+  const recent = filter === "last30";
+  const proof = {
+    year: recent ? undefined : year,
+    seen: new Set<string>(),
+    exclusions: [] as CoveredExclusion[],
+  };
   const cardKinds = new Map<string, ListedCardKind>();
-  const orders: ListedOrder[] = [];
+  const listed: MinimalOrder[] = [];
+  const inWindow = (order: MinimalOrder): boolean =>
+    order.orderDateKey >= startKey && order.orderDateKey <= endKey;
   const pages: DiscoveryCoverage["pages"] = [];
   const targetPage = await getPage(diagnostics);
-  let next = "https://www.amazon.in/your-orders/orders?timeFilter=year-" + year + "&language=en_GB";
+  let next =
+    "https://www.amazon.in/your-orders/orders?timeFilter=" +
+    filter +
+    "&language=en_GB";
   let cursor: Cursor | undefined;
-  let declaredYearCount: number | null = null;
+  let declaredCount: number | null = null;
+  let lastVisiblePage = 0;
+  let selectedCount = 0;
   for (let index = 1; index <= MAX_RESILIENT_PAGES; index++) {
     const previousSize = proof.seen.size;
     const previousIds = new Set(proof.seen);
-    const signals = await withNavigationProof(targetPage, url => {
-      const actual = listCursor(url, year);
-      return actual !== null && actual?.kind === cursor?.kind && actual?.value === cursor?.value;
-    }, async () => {
-      diagnostics.at("list", "LIST_NAVIGATION_FAILED");
-      await targetPage.goto(next, { waitUntil: "domcontentloaded", timeout: 15000 });
-      await requireResilientAuthentication(targetPage);
-      await targetPage.locator(ORDER_CARD_SELECTOR + ", .num-orders").first().waitFor({ timeout: 3000 });
-      const parsed = await readCurrentOrderPage(targetPage, diagnostics, {
-        startKey, endKey, maxOrders, orderOffset: orders.length, cardKinds, proof,
-      });
-      for (const { orderDateKey, ...order } of parsed.orders)
-        if (orderDateKey >= startKey && orderDateKey <= endKey) orders.push(order);
-      if (orders.length >= MAX_RESILIENT_ORDERS)
-        throw new ResilientExportError("ORDER_CAP_REACHED");
-      const evidence = await readPageEvidence(targetPage, year, ORDER_CARD_SELECTOR);
-      await requireResilientAuthentication(targetPage);
-      return evidence;
-    });
+    const signals = await withNavigationProof(
+      targetPage,
+      (url) => {
+        const actual = listCursor(url, filter);
+        if (!cursor && actual?.kind === "page" && actual.value === 0)
+          return true;
+        return (
+          actual !== null &&
+          actual?.kind === cursor?.kind &&
+          actual?.value === cursor?.value
+        );
+      },
+      async () => {
+        diagnostics.at("list", "LIST_NAVIGATION_FAILED");
+        await targetPage.goto(next, {
+          waitUntil: "domcontentloaded",
+          timeout: 15000,
+        });
+        await requireResilientAuthentication(targetPage);
+        await targetPage
+          .locator(ORDER_CARD_SELECTOR + ", .num-orders, #time-filter")
+          .first()
+          .waitFor({ state: "attached", timeout: 3000 });
+        const parsed = await readCurrentOrderPage(targetPage, diagnostics, {
+          startKey,
+          endKey,
+          maxOrders,
+          orderOffset: selectedCount,
+          cardKinds,
+          proof,
+        });
+        listed.push(...parsed.orders);
+        selectedCount += parsed.orders.filter(inWindow).length;
+        if (selectedCount >= MAX_RESILIENT_ORDERS)
+          throw new ResilientExportError("ORDER_CAP_REACHED");
+        const evidence = await readPageEvidence(
+          targetPage,
+          filter,
+          index,
+          ORDER_CARD_SELECTOR,
+        );
+        await requireResilientAuthentication(targetPage);
+        return evidence;
+      },
+    );
     const records = proof.seen.size - previousSize;
+    lastVisiblePage = Math.max(lastVisiblePage, signals.lastVisiblePage);
     pages.push({ page: index, records, cursor: cursor ?? null });
 
-    if (index === 1) declaredYearCount = signals.declaredCount;
-    if (signals.recordIds.length !== records || signals.recordIds.some(id => previousIds.has(id) || !proof.seen.has(id)) ||
-        records > 100 || (cursor?.kind === "startIndex" && records > 10) || declaredYearCount !== signals.declaredCount ||
-        (declaredYearCount !== null && proof.seen.size > declaredYearCount) ||
-        records === 0 && (index !== 1 || declaredYearCount !== 0 || !!signals.next))
+    if (index === 1) declaredCount = signals.declaredCount;
+    if (
+      signals.recordIds.length !== records ||
+      signals.recordIds.some(
+        (id) => previousIds.has(id) || !proof.seen.has(id),
+      ) ||
+      records > 100 ||
+      (cursor?.kind === "startIndex" && records > 10) ||
+      declaredCount !== signals.declaredCount ||
+      (recent && declaredCount === null) ||
+      (declaredCount !== null && proof.seen.size > declaredCount) ||
+      (records === 0 && (index !== 1 || declaredCount !== 0 || !!signals.next))
+    )
       throw new ResilientExportError("DISCOVERY_UNPROVEN");
 
     if (!signals.next) {
-      if (declaredYearCount !== null && proof.seen.size !== declaredYearCount ||
-          !signals.disabledNext && declaredYearCount === null)
+      if (
+        index < lastVisiblePage ||
+        (declaredCount !== null && proof.seen.size !== declaredCount) ||
+        (!signals.disabledNext && (recent || declaredCount === null)) ||
+        (recent && currentAmazonDate() !== discoveryDate)
+      )
         throw new ResilientExportError("DISCOVERY_UNPROVEN");
-      const termination = records === 0 ? "EMPTY_YEAR" :
-        signals.disabledNext ? "DISABLED_NEXT" : "YEAR_COUNT";
-      return { orders, exclusions: proof.exclusions, coverage: {
-        termination, pagesScanned: index, pageLimit: MAX_RESILIENT_PAGES,
-        orderLimit: maxOrders, declaredYearCount, pages, observedCount: proof.seen.size,
-        outsideWindowCount: proof.seen.size - orders.length - proof.exclusions.length,
-      } };
+      const orders = listed
+        .filter(inWindow)
+        .map(({ orderDateKey: _orderDateKey, ...order }) => order);
+      const termination =
+        !recent && records === 0
+          ? "EMPTY_YEAR"
+          : signals.disabledNext
+            ? "DISABLED_NEXT"
+            : "YEAR_COUNT";
+      return {
+        orders,
+        exclusions: proof.exclusions,
+        coverage: {
+          filter,
+          discoveryDate,
+          termination,
+          pagesScanned: index,
+          pageLimit: MAX_RESILIENT_PAGES,
+          orderLimit: maxOrders,
+          declaredCount,
+          pages,
+          observedCount: proof.seen.size,
+          outsideWindowCount:
+            proof.seen.size - orders.length - proof.exclusions.length,
+        },
+      };
     }
-    if (declaredYearCount !== null && declaredYearCount <= proof.seen.size)
+    if (declaredCount !== null && declaredCount <= proof.seen.size)
       throw new ResilientExportError("DISCOVERY_UNPROVEN");
-    if (index === MAX_RESILIENT_PAGES) throw new ResilientExportError("PAGE_CAP_REACHED");
-    ({ next, cursor } = advanceList(signals.next, targetPage.url(), year, cursor, records));
+    if (index === MAX_RESILIENT_PAGES)
+      throw new ResilientExportError("PAGE_CAP_REACHED");
+    const pageUrl = targetPage.url();
+    const previous =
+      cursor ?? listCursor(new URL(pageUrl), filter) ?? undefined;
+    ({ next, cursor } = advanceList(
+      signals.next,
+      pageUrl,
+      filter,
+      previous,
+      records,
+    ));
   }
   throw new ResilientExportError("PAGE_CAP_REACHED");
 }

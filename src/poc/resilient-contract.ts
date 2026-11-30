@@ -8,6 +8,7 @@ import { NOW_LINE_TOTAL_ONLY } from "./now-line-total";
 import {
   amazonUrl,
   COVERAGE_ENDS,
+  discoveryFilterForWindow,
   EXCLUSION_REASONS,
   hasOrderIdentity,
   MAX_RESILIENT_ORDERS,
@@ -17,7 +18,7 @@ import {
 } from "./resilient-proof";
 
 export const RESILIENT_KIND = "amazon-in-resilient-export";
-export const RESILIENT_VERSION = 1;
+export const RESILIENT_VERSION = 2;
 export const RESILIENT_DIRECTORY = "amazon-resilient-results";
 export const BATCH_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -129,6 +130,11 @@ const resultSchema = z
     window: z.object({ startDate: date, endDate: date }).strict(),
     coverage: z
       .object({
+        filter: z.union([
+          z.literal("last30"),
+          z.string().regex(/^year-\d{4}$/),
+        ]),
+        discoveryDate: date,
         termination: z.enum(COVERAGE_ENDS),
         pagesScanned: z.number().int().min(1).max(MAX_RESILIENT_PAGES),
         pageLimit: z.literal(MAX_RESILIENT_PAGES),
@@ -151,7 +157,7 @@ const resultSchema = z
           )
           .min(1)
           .max(MAX_RESILIENT_PAGES),
-        declaredYearCount: count.nullable(),
+        declaredCount: count.nullable(),
         observedCount: count,
         outsideWindowCount: count,
       })
@@ -308,6 +314,7 @@ export function validateResilientResult(
     startDate: string;
     endDate: string;
     maxOrders: number;
+    discoveryDate: string;
   },
 ): ResilientResult {
   const parsed = resultSchema.safeParse(input);
@@ -319,20 +326,28 @@ export function validateResilientResult(
     window.startDate !== expected.startDate ||
     window.endDate !== expected.endDate ||
     coverage.orderLimit !== expected.maxOrders ||
+    coverage.discoveryDate !== expected.discoveryDate ||
     window.startDate > window.endDate ||
-    window.startDate.slice(0, 4) !== window.endDate.slice(0, 4)
+    window.startDate.slice(0, 4) !== window.endDate.slice(0, 4) ||
+    coverage.filter !==
+      discoveryFilterForWindow(
+        window.startDate,
+        window.endDate,
+        coverage.discoveryDate,
+      )
   )
     return invalid();
+  const recent = coverage.filter === "last30";
+  const empty = coverage.observedCount === 0;
   if (
+    (recent &&
+      (coverage.termination !== "DISABLED_NEXT" ||
+        coverage.declaredCount === null)) ||
+    (!recent && (coverage.termination === "EMPTY_YEAR") !== empty) ||
+    (empty && (coverage.declaredCount !== 0 || coverage.pagesScanned !== 1)) ||
     coverage.pagesScanned !== coverage.pages.length ||
     coverage.pages.some((p, i) => {
-      if (
-        p.page !== i + 1 ||
-        (coverage.termination === "EMPTY_YEAR"
-          ? p.records !== 0
-          : p.records === 0)
-      )
-        return true;
+      if (p.page !== i + 1 || (p.records === 0) !== empty) return true;
       if (i === 0) return p.cursor !== null;
       const previous = coverage.pages[i - 1];
       if (
@@ -341,19 +356,18 @@ export function validateResilientResult(
       )
         return true;
       return p.cursor.kind === "page"
-        ? p.cursor.value !== i + 1
-        : p.cursor.value !== i * 10 ||
+        ? p.cursor.value !== i
+        : recent ||
+            p.cursor.value !== i * 10 ||
             previous.records !== 10 ||
             p.records > 10;
     }) ||
     coverage.pages.reduce((n, p) => n + p.records, 0) !==
       coverage.observedCount ||
-    (coverage.declaredYearCount !== null &&
-      coverage.declaredYearCount !== coverage.observedCount) ||
+    (coverage.declaredCount !== null &&
+      coverage.declaredCount !== coverage.observedCount) ||
     (coverage.termination === "YEAR_COUNT" &&
-      coverage.declaredYearCount === null) ||
-    (coverage.termination === "EMPTY_YEAR" &&
-      (coverage.declaredYearCount !== 0 || coverage.pagesScanned !== 1)) ||
+      coverage.declaredCount === null) ||
     coverage.observedCount !==
       selected.length + exclusions.length + coverage.outsideWindowCount ||
     selected.length > coverage.orderLimit

@@ -16,6 +16,8 @@ import {
   writeResilientResult,
 } from "../../../src/poc/resilient-contract";
 import {
+  currentAmazonDate,
+  discoveryFilterForWindow,
   ResilientExportError,
   UnresolvedOrderError,
 } from "../../../src/poc/resilient-proof";
@@ -67,22 +69,26 @@ function scenario(orders = summaries, outsideWindowCount = 0) {
     ReturnType<Dependencies["discover"]>,
     Parameters<Dependencies["discover"]>
   >();
-  discover.mockResolvedValue({
-    orders,
-    exclusions: [],
-    coverage: {
-      termination: observedCount
-        ? ("DISABLED_NEXT" as const)
-        : ("EMPTY_YEAR" as const),
-      pagesScanned: 1,
-      pageLimit: 20 as const,
-      orderLimit: options.maxOrders,
-      pages: [{ page: 1, records: observedCount, cursor: null }],
-      declaredYearCount: observedCount,
-      observedCount,
-      outsideWindowCount,
-    },
-  });
+  discover.mockImplementation(
+    async (_start, _end, _max, _trace, discoveryDate) => ({
+      orders,
+      exclusions: [],
+      coverage: {
+        filter: "year-2026",
+        discoveryDate: discoveryDate ?? currentAmazonDate(),
+        termination: observedCount
+          ? ("DISABLED_NEXT" as const)
+          : ("EMPTY_YEAR" as const),
+        pagesScanned: 1,
+        pageLimit: 20 as const,
+        orderLimit: options.maxOrders,
+        pages: [{ page: 1, records: observedCount, cursor: null }],
+        declaredCount: observedCount,
+        observedCount,
+        outsideWindowCount,
+      },
+    }),
+  );
   const extract = jest.fn<
     ReturnType<Dependencies["extract"]>,
     Parameters<Dependencies["extract"]>
@@ -167,7 +173,7 @@ test("verified and unresolved outcomes have isolated traces and bind every selec
   });
   const result = await runResilientExport(options, d);
   expect(result).toMatchObject({
-    schemaVersion: 1,
+    schemaVersion: 2,
     kind: "amazon-in-resilient-export",
     batchId,
     disposition: "partial",
@@ -280,9 +286,10 @@ test("validator refuses unknown versions, bad partitions, money and unallowliste
     new UnresolvedOrderError("HFC_VOUCHER_UNSUPPORTED"),
   );
   const valid = await runResilientExport(options, d);
+  const expected = { ...options, discoveryDate: valid.coverage.discoveryDate };
   const mutations: Array<(value: any) => void> = [
     (v) => {
-      v.schemaVersion = 2;
+      v.schemaVersion = 1;
     },
     (v) => {
       v.kind = "legacy";
@@ -303,7 +310,7 @@ test("validator refuses unknown versions, bad partitions, money and unallowliste
       v.coverage.pages[0].cursor = { kind: "page", value: 2 };
     },
     (v) => {
-      v.coverage.declaredYearCount += 1;
+      v.coverage.declaredCount += 1;
     },
     (v) => {
       v.outcomes.pop();
@@ -345,13 +352,98 @@ test("validator refuses unknown versions, bad partitions, money and unallowliste
   for (const mutate of mutations) {
     const candidate = JSON.parse(JSON.stringify(valid));
     mutate(candidate);
-    expect(() => validateResilientResult(candidate, options)).toThrow(
+    expect(() => validateResilientResult(candidate, expected)).toThrow(
       "RESULT_INVALID",
     );
   }
   expect(() =>
-    validateResilientResult(valid, { ...options, batchId: orderId(9) }),
+    validateResilientResult(valid, { ...expected, batchId: orderId(9) }),
   ).toThrow("RESULT_INVALID");
+});
+
+test("only the current inclusive 14-day same-year window selects last30 using India time", () => {
+  const clock = jest
+    .spyOn(Date, "now")
+    .mockReturnValue(Date.parse("2026-09-19T18:30:00Z"));
+  try {
+    const today = currentAmazonDate();
+    expect(today).toBe("2026-09-20");
+    expect(discoveryFilterForWindow("2026-09-07", today, today)).toBe("last30");
+    expect(discoveryFilterForWindow("2026-09-06", today, today)).toBe(
+      "year-2026",
+    );
+    expect(discoveryFilterForWindow("2026-09-06", "2026-09-19", today)).toBe(
+      "year-2026",
+    );
+    expect(discoveryFilterForWindow("2025-12-17", "2025-12-17", today)).toBe(
+      "year-2025",
+    );
+    expect(
+      discoveryFilterForWindow("2026-12-29", "2027-01-11", "2027-01-11"),
+    ).toBe("year-2026");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("validator binds recent coverage to the invocation date, filter, count and zero-based cursor", async () => {
+  const d = scenario();
+  const valid = await runResilientExport(options, d);
+  const window = { startDate: options.startDate, endDate: "2026-01-15" };
+  const expected = { ...options, ...window, discoveryDate: window.endDate };
+  const recent = {
+    ...valid,
+    window,
+    coverage: {
+      ...valid.coverage,
+      filter: "last30",
+      discoveryDate: expected.discoveryDate,
+      pagesScanned: 3,
+      pages: [
+        { page: 1, records: 1, cursor: null },
+        { page: 2, records: 1, cursor: { kind: "page", value: 1 } },
+        { page: 3, records: 1, cursor: { kind: "page", value: 2 } },
+      ],
+    },
+  };
+  expect(validateResilientResult(recent, expected)).toEqual(recent);
+  const mutations = [
+    { filter: "year-2026" },
+    { discoveryDate: "2026-01-16" },
+    { declaredCount: null },
+    { declaredCount: 4 },
+    { termination: "YEAR_COUNT" },
+    {
+      pages: recent.coverage.pages.map((page) =>
+        page.cursor
+          ? {
+              ...page,
+              cursor: { kind: "startIndex", value: 10 * (page.page - 1) },
+            }
+          : page,
+      ),
+    },
+    {
+      pages: recent.coverage.pages.map((page) =>
+        page.cursor
+          ? { ...page, cursor: { kind: "page", value: page.page } }
+          : page,
+      ),
+    },
+    {
+      pages: recent.coverage.pages.map((page) =>
+        page.cursor ? { ...page, cursor: { kind: "page", value: 1 } } : page,
+      ),
+    },
+  ];
+  for (const mutation of mutations) {
+    expect(() =>
+      validateResilientResult(
+        { ...recent, coverage: { ...recent.coverage, ...mutation } },
+        expected,
+      ),
+    ).toThrow("RESULT_INVALID");
+  }
 });
 
 test("README example envelopes pass the same runtime validator", async () => {
@@ -374,6 +466,7 @@ test("README example envelopes pass the same runtime validator", async () => {
         batchId: sample.batchId,
         ...sample.window,
         maxOrders: sample.coverage.orderLimit,
+        discoveryDate: sample.coverage.discoveryDate,
       }),
     ).toEqual(sample);
   }

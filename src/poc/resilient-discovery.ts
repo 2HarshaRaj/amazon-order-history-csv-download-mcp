@@ -3,6 +3,7 @@ import type { Locator, Page } from "playwright";
 import {
   amazonUrl,
   hasOrderIdentity,
+  type DiscoveryFilter,
   type ListCursor,
   ResilientExportError,
 } from "./resilient-proof";
@@ -12,6 +13,7 @@ export interface PageEvidence {
   declaredCount: number | null;
   next: string | null;
   disabledNext: boolean;
+  lastVisiblePage: number;
   recordIds: string[];
 }
 
@@ -19,12 +21,15 @@ function unproven(): never {
   throw new ResilientExportError("DISCOVERY_UNPROVEN");
 }
 
-export function listCursor(url: URL, year: number): Cursor | undefined | null {
+export function listCursor(
+  url: URL,
+  filter: DiscoveryFilter,
+): Cursor | undefined | null {
   const keys = ["timeFilter", "language", "page", "startIndex", "ref", "ref_"];
   const query = url.searchParams;
   if (
     url.pathname !== "/your-orders/orders" ||
-    query.get("timeFilter") !== "year-" + year ||
+    query.get("timeFilter") !== filter ||
     [...query].some(
       ([key, value]) =>
         !keys.includes(key) ||
@@ -40,6 +45,7 @@ export function listCursor(url: URL, year: number): Cursor | undefined | null {
   if (used.length === 0) return undefined;
   if (used.length !== 1) return null;
   const kind = used[0];
+  if (filter === "last30" && kind !== "page") return null;
   const raw = query.get(kind) ?? "";
   if (!/^(?:0|[1-9][0-9]{0,3})$/.test(raw)) return null;
   return { kind, value: Number(raw) };
@@ -48,19 +54,16 @@ export function listCursor(url: URL, year: number): Cursor | undefined | null {
 export function advanceList(
   href: string,
   previousUrl: string,
-  year: number,
+  filter: DiscoveryFilter,
   previous: Cursor | undefined,
   records: number,
 ): { next: string; cursor: Cursor } {
   const url = amazonUrl(href, previousUrl);
   if (!url || url.pathname !== "/your-orders/orders")
     throw new ResilientExportError("ROUTE_UNSAFE");
-  const cursor = listCursor(url, year);
+  const cursor = listCursor(url, filter);
   if (!cursor || (previous && previous.kind !== cursor.kind)) return unproven();
-  const expected =
-    cursor.kind === "page"
-      ? (previous?.value ?? 1) + 1
-      : (previous?.value ?? 0) + 10;
+  const expected = (previous?.value ?? 0) + (cursor.kind === "page" ? 1 : 10);
   if (
     cursor.value !== expected ||
     (cursor.kind === "startIndex" && records !== 10)
@@ -71,11 +74,12 @@ export function advanceList(
 
 export async function readPageEvidence(
   page: Page,
-  year: number,
+  filter: DiscoveryFilter,
+  pageNumber: number,
   cardSelector: string,
 ): Promise<PageEvidence> {
   const proof = await page.evaluate(
-    ({ yearValue, cardSelector }) => {
+    ({ filter, pageNumber, cardSelector }) => {
       const current = (element: Element): boolean => {
         for (
           let node: Element | null = element;
@@ -149,30 +153,80 @@ export async function readPageEvidence(
       const selectors = Array.from(
         document.querySelectorAll<HTMLSelectElement>("select#time-filter"),
       );
+      const select = selectors[0];
+      const recent = filter === "last30";
       if (
         selectors.length > 1 ||
-        (selectors[0] && selectors[0].value !== "year-" + yearValue)
+        (recent && !select) ||
+        (select &&
+          (select.closest(cardSelector) ||
+            select.value !== filter ||
+            select.selectedOptions.length !== 1 ||
+            select.selectedOptions[0].disabled ||
+            (recent &&
+              !/^last 30 days$/i.test(text(select.selectedOptions[0])))))
       )
         return null;
-      const counts = Array.from(document.querySelectorAll(".num-orders"));
+
+      // The live count can be a plain text sibling of the filter control.
+      // The styled dropdown may hide the native select inside that control.
+      const countPattern = /^(0|[1-9]\d{0,4}) orders? placed in$/i;
+      const ownedCount = (el: Element): boolean =>
+        !!select &&
+        !el.closest(cardSelector) &&
+        !!el.parentElement?.contains(select);
+      const counts = nodes.filter(
+        (el) =>
+          el.matches(".num-orders") ||
+          (ownedCount(el) &&
+            el.parentElement !== document.body &&
+            !el.contains(select) &&
+            el.matches("span,div,p,label,h1,h2,h3") &&
+            current(el) &&
+            countPattern.test(text(el)) &&
+            !Array.from(el.children).some((child) => text(child) === text(el))),
+      );
       let declaredCount: number | null = null;
       if (counts.length) {
         const match =
           counts.length === 1 &&
+          ownedCount(counts[0]) &&
           current(counts[0]) &&
-          /^(0|[1-9]\d{0,4}) orders? placed in$/i.exec(text(counts[0]));
-        // Amazon's styled dropdown can hide the native select. Its selected
-        // value still binds this count to the requested year.
-        if (!match || !selectors[0]) return null;
+          countPattern.exec(text(counts[0]));
+        if (!match) return null;
         declaredCount = Number(match[1]);
       }
       const pagers = Array.from(document.querySelectorAll(".a-pagination"));
       if (pagers.length === 0)
-        return { declaredCount, next: null, disabledNext: false, recordIds };
+        return {
+          declaredCount,
+          next: null,
+          disabledNext: false,
+          lastVisiblePage: 0,
+          recordIds,
+        };
       if (
         pagers.length !== 1 ||
         !current(pagers[0]) ||
         pagers[0].tagName !== "UL"
+      )
+        return null;
+      const lastVisiblePage = Math.max(
+        0,
+        ...Array.from(pagers[0].children)
+          .filter((el) => current(el) && /^\d+$/.test(text(el)))
+          .map((el) => Number(text(el))),
+      );
+      const selectedPages = Array.from(
+        pagers[0].querySelectorAll(".a-selected"),
+      );
+      if (
+        (recent || selectedPages.length > 0) &&
+        (selectedPages.length !== 1 ||
+          selectedPages[0].parentElement !== pagers[0] ||
+          selectedPages[0].tagName !== "LI" ||
+          !current(selectedPages[0]) ||
+          text(selectedPages[0]) !== String(pageNumber))
       )
         return null;
       const last = Array.from(pagers[0].querySelectorAll(".a-last"));
@@ -195,12 +249,18 @@ export async function readPageEvidence(
       const controls = Array.from(
         next.querySelectorAll("a,button,[role='button']"),
       );
-      if (next.classList.contains("a-disabled"))
-        return controls.length === 0
-          ? { declaredCount, next: null, disabledNext: true, recordIds }
+      const ariaDisabled = next.getAttribute("aria-disabled");
+      if (next.classList.contains("a-disabled") || ariaDisabled === "true")
+        return controls.length === 0 && ariaDisabled !== "false"
+          ? {
+              declaredCount,
+              next: null,
+              disabledNext: true,
+              lastVisiblePage,
+              recordIds,
+            }
           : null;
       if (
-        next.getAttribute("aria-disabled") === "true" ||
         controls.length !== 1 ||
         controls[0].tagName !== "A" ||
         !current(controls[0]) ||
@@ -209,10 +269,16 @@ export async function readPageEvidence(
         return null;
       const href = controls[0].getAttribute("href");
       return href
-        ? { declaredCount, next: href, disabledNext: false, recordIds }
+        ? {
+            declaredCount,
+            next: href,
+            disabledNext: false,
+            lastVisiblePage,
+            recordIds,
+          }
         : null;
     },
-    { yearValue: year, cardSelector },
+    { filter, pageNumber, cardSelector },
   );
   return proof ?? unproven();
 }

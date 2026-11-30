@@ -25,7 +25,7 @@ import {
 import { validateNowUrl } from "./amazon-now";
 import { NOW_LINE_TOTAL_ONLY } from "./now-line-total";
 import { BATCH_ID, isBoundOutput, RESILIENT_KIND, RESILIENT_VERSION, resultCounts, type ResilientOutcome, type ResilientResult, validateResilientResult, validateVerifiedOrder, writeResilientResult } from "./resilient-contract";
-import { ResilientExportError, UnresolvedOrderError } from "./resilient-proof";
+import { currentAmazonDate, ResilientExportError, UnresolvedOrderError } from "./resilient-proof";
 
 const MAX_ORDERS = 50;
 const DEFAULT_MAX_ORDERS = 20;
@@ -588,8 +588,9 @@ export async function runResilientExport(
   let closing = false;
   let phase: "discovery" | "order" | "result" | "output" = "discovery";
   try {
+    const discoveryDate = currentAmazonDate();
     const { orders, exclusions, coverage } = await dependencies.discover(
-      options.startDate, options.endDate, options.maxOrders, new FailureDiagnostics(),
+      options.startDate, options.endDate, options.maxOrders, new FailureDiagnostics(), discoveryDate,
     );
     phase = "order";
     const selected = orders.map(({ orderId, orderDate }) => ({ orderId, orderDate }));
@@ -628,7 +629,7 @@ export async function runResilientExport(
       disposition: counts.unresolved ? "partial" : "complete",
       window: { startDate: options.startDate, endDate: options.endDate },
       coverage, selected, exclusions, outcomes, counts,
-    }, options);
+    }, { ...options, discoveryDate });
     closing = true;
     await dependencies.close();
     phase = "output";
