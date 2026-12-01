@@ -1,7 +1,10 @@
 import { existsSync, readFileSync } from "fs";
-import { access, rm } from "fs/promises";
+import { access, readFile, readdir, rm } from "fs/promises";
 import { makeTestDirectory } from "../helpers/temp-directory";
-import { FailureDiagnostics } from "../../src/poc/failure-diagnostics";
+import {
+  FailureDiagnostics,
+  writeResilientRetailDiagnostic,
+} from "../../src/poc/failure-diagnostics";
 import { join } from "path";
 import { Browser, BrowserContext, chromium } from "playwright";
 import {
@@ -12,6 +15,7 @@ import { FLIGHT_SERVICE_ASIN } from "../../src/poc/flight-booking";
 import { ALEXA_UPGRADE } from "../../src/poc/digital-upgrade";
 import * as discovery from "../../src/poc/resilient-discovery";
 import * as discoveryProof from "../../src/poc/resilient-proof";
+import type { ResilientRetailDiagnostic } from "../../src/poc/resilient-retail-diagnostics";
 import {
   closeBrowser,
   closeResilientBrowser,
@@ -163,12 +167,16 @@ testBrowser("resilient producer with offline Chromium", () => {
     await context.close();
     jest.restoreAllMocks();
   });
-  const run = (override: Partial<ResilientCliOptions> = {}) => {
+  const run = (
+    override: Partial<ResilientCliOptions> = {},
+    report = jest.fn(async (_diagnostic: ResilientRetailDiagnostic) => {}),
+  ) => {
     const write = jest.fn(async () => {});
     const close = jest.fn(closeResilientBrowser);
     return {
       write,
       close,
+      report,
       promise: runResilientExport(
         { ...options, ...override },
         {
@@ -176,6 +184,7 @@ testBrowser("resilient producer with offline Chromium", () => {
           extract: extractResilientOrder,
           close,
           write,
+          report,
         },
       ),
     };
@@ -1108,10 +1117,35 @@ testBrowser("resilient producer with offline Chromium", () => {
               '</div><div id="od-subtotals"><div class="a-row">Grand Total ₹0.00</div></div>' +
               '<div data-component="purchasedItems"><div data-component="itemTitle"><a href="/dp/B000000091">Synthetic unpriced product</a></div></div>',
           };
-    const testRun = run();
-    await expect(testRun.promise).rejects.toMatchObject({
-      reason: "SYSTEMIC_FAILURE",
-    });
-    expect(testRun.write).not.toHaveBeenCalled();
+    const directory = await makeTestDirectory("resilient-retail-fatal-");
+    const reports = join(directory, "failure-reports");
+    const output = join(directory, "amazon-resilient-results", batchId + ".json");
+    const report = jest.fn((diagnostic: ResilientRetailDiagnostic) =>
+      writeResilientRetailDiagnostic(diagnostic, reports),
+    );
+    try {
+      const testRun = run({ output }, report);
+      await expect(testRun.promise).rejects.toMatchObject({
+        reason: "SYSTEMIC_FAILURE",
+        message: "SYSTEMIC_FAILURE",
+      });
+      expect(testRun.close).toHaveBeenCalledTimes(1);
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(testRun.write).not.toHaveBeenCalled();
+      await expect(access(output)).rejects.toMatchObject({ code: "ENOENT" });
+      const files = await readdir(reports);
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/^failure-.*\.json$/);
+      expect(JSON.parse(await readFile(join(reports, files[0]), "utf8"))).toEqual({
+        stage: "retail-dom",
+        reason: "RETAIL_PRICE_COUNT",
+        rowIndex: 0,
+        rowCount: 1,
+        itemCount: 1,
+        matchCount: 0,
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   }, 15000);
 });

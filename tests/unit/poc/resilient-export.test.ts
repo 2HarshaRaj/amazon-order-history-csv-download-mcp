@@ -23,6 +23,7 @@ import {
   ResilientExportError,
   UnresolvedOrderError,
 } from "../../../src/poc/resilient-proof";
+import { resilientRetailFailure } from "../../../src/poc/resilient-retail-diagnostics";
 
 const batchId = "01234567-89ab-4cde-8f01-234567890abc";
 const startDate = "2026-01-02",
@@ -256,17 +257,40 @@ test.each([
   "a fatal failure after a verified order prevents publication (%#)",
   async (error, reason, closes) => {
     const d = scenario();
+    const report = jest.fn(async () => {});
     d.extract
       .mockResolvedValueOnce(detail(orderId(1)))
       .mockRejectedValueOnce(error);
-    await expect(runResilientExport(options, d)).rejects.toMatchObject({
+    await expect(runResilientExport(options, { ...d, report })).rejects.toMatchObject({
       reason,
     });
     expect(d.extract).toHaveBeenCalledTimes(2);
     expect(d.close).toHaveBeenCalledTimes(closes ? 1 : 0);
     expect(d.write).not.toHaveBeenCalled();
+    expect(report).not.toHaveBeenCalled();
   },
 );
+
+test("failed diagnostic reporting and cleanup preserve the original retail fatal", async () => {
+  const d = scenario();
+  const diagnostic = {
+    stage: "retail-comparison",
+    reason: "RETAIL_NAME_MISMATCH",
+    rowIndex: 0,
+    rowCount: 1,
+    itemCount: 1,
+  } as const;
+  const fatal = resilientRetailFailure(diagnostic);
+  const report = jest.fn().mockRejectedValue(new Error("Synthetic writer failure"));
+  d.extract.mockRejectedValueOnce(fatal);
+  d.close.mockRejectedValueOnce(new Error("Synthetic cleanup failure"));
+  await expect(runResilientExport(options, { ...d, report })).rejects.toBe(fatal);
+  expect(d.close).toHaveBeenCalledTimes(1);
+  expect(report).toHaveBeenCalledTimes(1);
+  expect(report).toHaveBeenCalledWith(diagnostic);
+  expect(d.extract).toHaveBeenCalledTimes(1);
+  expect(d.write).not.toHaveBeenCalled();
+});
 
 test("a failed browser close or owner-only write prevents a success disposition", async () => {
   const closing = scenario();

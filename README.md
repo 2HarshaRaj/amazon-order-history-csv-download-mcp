@@ -755,8 +755,10 @@ does not upload data or integrate with Google Sheets, Fold, or any consumer
 repository.
 
 
-Failures automatically create a separate, private JSON diagnostic report in
-`~/.amazon-order-history-poc/failure-reports/` (on Windows:
+### Failure diagnostics
+
+Strict export failures automatically create a separate, private JSON
+diagnostic report in `~/.amazon-order-history-poc/failure-reports/` (on Windows:
 `$HOME\.amazon-order-history-poc\failure-reports`). No debug flag is required.
 This directory is outside Git repositories and separate from the exported JSON.
 Console output and scheduled operational logs contain only stage/reason codes,
@@ -864,8 +866,9 @@ or file contents. Reports use owner-only Windows ACLs (via local PowerShell) or
 POSIX directory/file modes `0700`/`0600`. If access cannot be restricted, the
 report is not written. Do not relax permissions to make reporting work.
 
-On each export, reports aged 30 days are removed, with a maximum of 50 managed
-files at 128 KiB each (6.25 MiB total). Reports cap item/adjustment lines at 100
+Each strict export and resilient retail diagnostic write applies the shared
+30-day retention limit, with a maximum of 50 managed files at 128 KiB each
+(6.25 MiB total). Strict reports cap item/adjustment lines at 100
 and technical events/timings at 200; `truncated` flags omitted evidence. The
 writer validates the complete report against a strict recursive runtime allowlist
 before touching the filesystem; unexpected fields or unsafe values reject the
@@ -925,6 +928,39 @@ or the same line with `partial`. A fatal exit emits
 `AMAZON_RESILIENT_FATAL <reason>`, with an additional fixed manual sign-in
 message for authentication. These lines contain counts and fixed codes.
 Treat missing, conflicting, or unknown exit/status evidence as fatal.
+
+#### Owner-local retail failure diagnostics (Issue #38)
+
+A fatal conventional retail item-proof rejection can leave a minimal report
+in the protected `~/.amazon-order-history-poc/failure-reports/` directory.
+Open it locally with the Windows instructions under
+[failure diagnostics](#failure-diagnostics). Look for a recent `failure-*.json`
+with top-level `stage` and `reason`. These reports share the existing private
+permissions, atomic write and retention policy.
+
+- `retail-dom` identifies a rejected purchased-item container, row scope,
+  field ownership or bound, or a row's title, current INR price or quantity
+  evidence. `RETAIL_PRICE_EVIDENCE_MISSING` means no candidate satisfied
+  both the existing visibility and INR format checks.
+- `retail-comparison` identifies missing proof, empty extracted items, a
+  count mismatch, an invalid row, or the first failed URL/path, ASIN, name,
+  quantity or price comparison. `RETAIL_PRICE_MISMATCH` means at least one
+  candidate did not parse to the extracted unit-price amount.
+
+Only the first rejection in validation order is reported. A browser-wide
+rejection takes precedence over extracted item counts, and counts take
+precedence over row inspection. `rowIndex`, when available, is zero-based
+(0–99). Available `containerCount`, `rowCount`, `itemCount` and
+`matchCount` are bounded to 0–100. `matchCount` counts candidate fields
+for a cardinality check. Unexpected errors or unavailable local storage can
+leave no retail report. The report contains no purchase values, identities,
+page content or exception text. Share only the fixed stage/reason and any
+needed bounded indexes or counts after local inspection. Keep report files
+out of repositories and synced folders.
+
+The fatal status remains `AMAZON_RESILIENT_FATAL SYSTEMIC_FAILURE` with
+exit `1` and no new export. Validation, reconciliation, and the v2
+consumer contract are unchanged.
 
 #### Discovery and historical retry
 
