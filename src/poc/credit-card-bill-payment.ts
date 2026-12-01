@@ -1,15 +1,13 @@
 /// <reference lib="dom" />
 import type { Locator } from "playwright";
 import { z } from "zod/v4";
+import { CREDIT_CARD_BILL_WIDGET_FINGERPRINT } from "./credit-card-bill-widget-fingerprint";
 import { DiagnosticError } from "./failure-diagnostics";
 
 // Public catalogue identity for the observed presentation. The independent
 // transaction type must also be present on the owned details action.
 export const CREDIT_CARD_BILL_ASIN = "B07X6GNBNT";
 const BILL_TYPE = "hfc_credit_card";
-// The public, non-data comments in the observed collapsible-actions widget.
-const WIDGET_COMMENT_DIGEST =
-  "14107c81766b479aff418b594b2b3643d843d121a0907e58018363d10dd65033";
 const classification = z.enum(["none", "invalid", "verified"]);
 
 export function unverifiedCreditCardBill(): DiagnosticError {
@@ -30,7 +28,7 @@ export async function verifyCreditCardBillPaymentCard(
     .evaluate(
       async (
         root,
-        { orderId, cardSelector, asin, billType, commentDigest },
+        { orderId, cardSelector, asin, billType, widgetFingerprint },
       ) => {
         const url = (el: Element): URL | undefined => {
           try {
@@ -438,49 +436,12 @@ export async function verifyCreditCardBillPaymentCard(
               ".yo-collapsible-actions--expanded.yo-collapsible-actions__list>li:nth-child(n+4){display:list-item}"
         )
           return "invalid";
-        const source = script.textContent ?? "";
-        if (
-          source.length > 1200 ||
-          !/^[\t\n\r -~]+$/.test(source) ||
-          /[\\\x60@]|https?:|<\s*(?:div|span|a|img|button|input)\b/i.test(
-            source,
-          )
-        )
+        const source = script.textContent;
+        if (source === null || source.length > widgetFingerprint.byteLength)
           return "invalid";
-        const commentPattern = /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g;
-        const comments = [...source.matchAll(commentPattern)].map(([comment]) =>
-          norm(comment),
-        );
-        const uncommented = source.replace(commentPattern, " ");
-        const quoted = /(["'])(.*?)\1/g;
-        const literals = [...uncommented.matchAll(quoted)].map(
-          ([, , value]) => value,
-        );
-        const program = uncommented.replace(quoted, "''");
-        const expectedLiterals = [
-          ".yo-collapsible-actions__list > li",
-          ".yo-collapsible-actions__toggle",
-          "yo-collapsible-actions--expanded",
-          "none",
-          '.yo-collapsible-actions__expander a[data-action="a-expander-toggle"]',
-          "click",
-          "yo-collapsible-actions--expanded",
-        ];
-        if (
-          literals.length !== expectedLiterals.length ||
-          literals.some(
-            (literal, index) => literal !== expectedLiterals[index],
-          ) ||
-          !/^\s*\(function\s*\(/.test(program) ||
-          !/\}\s*\)\s*\([^()]*\)\s*;?\s*$/.test(program) ||
-          !/^[A-Za-z0-9 _.$()[\]{},;:+?=<>!&|*%'\r\n\t/-]+$/.test(program) ||
-          (program.match(/\b[0-9]+\b/g) ?? []).join() !== "4" ||
-          !program.includes("querySelectorAll") ||
-          !program.includes("addEventListener") ||
-          /\b(?:fetch|XMLHttpRequest|innerHTML|outerHTML|insertAdjacentHTML|textContent|innerText|eval|Function)\b/.test(
-            program,
-          )
-        )
+        // Hash the complete DOM text, including whitespace and comments.
+        const scriptBytes = new TextEncoder().encode(source);
+        if (scriptBytes.byteLength !== widgetFingerprint.byteLength)
           return "invalid";
 
         const textFields = new Set([
@@ -595,24 +556,18 @@ export async function verifyCreditCardBillPaymentCard(
           )
             return "invalid";
         }
-        if (comments.length) {
-          const hash = await crypto.subtle.digest(
-            "SHA-256",
-            new TextEncoder().encode(comments.join("\n")),
-          );
-          const digest = Array.from(new Uint8Array(hash), (byte) =>
-            byte.toString(16).padStart(2, "0"),
-          ).join("");
-          if (digest !== commentDigest) return "invalid";
-        }
-        return "verified";
+        const hash = await crypto.subtle.digest("SHA-256", scriptBytes);
+        const digest = Array.from(new Uint8Array(hash), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join("");
+        return digest === widgetFingerprint.sha256 ? "verified" : "invalid";
       },
       {
         orderId,
         cardSelector,
         asin: CREDIT_CARD_BILL_ASIN,
         billType: BILL_TYPE,
-        commentDigest: WIDGET_COMMENT_DIGEST,
+        widgetFingerprint: CREDIT_CARD_BILL_WIDGET_FINGERPRINT,
       },
       { timeout: 3000 },
     )

@@ -907,6 +907,9 @@ opening either destination.
 
 The only supported hidden control is the observed no-op **More options**
 expander with an empty collapsed panel and its scoped stylesheet and script.
+The producer checks the length and SHA-256 of the complete inline script's DOM
+`textContent` encoded as UTF-8. Whitespace and comments are included exactly as
+returned by the DOM. Any change to that text fails closed.
 Visible and hidden text beyond the verified roles, additional imagery or
 controls anywhere in the card, and any nested unowned content fail closed
 with `LIST_CREDIT_CARD_BILL_UNVERIFIED` when bill proof is required. The

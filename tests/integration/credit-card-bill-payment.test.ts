@@ -20,6 +20,25 @@ import {
   billFixturePixel,
   creditCardBillCard,
 } from "../helpers/credit-card-bill-card";
+import { syntheticBillWidgetFingerprint } from "../helpers/credit-card-bill-widget";
+
+jest.mock("../../src/poc/credit-card-bill-widget-fingerprint", () => {
+  const { syntheticBillWidgetFingerprint } = jest.requireActual<
+    typeof import("../helpers/credit-card-bill-widget")
+  >("../helpers/credit-card-bill-widget");
+  return {
+    CREDIT_CARD_BILL_WIDGET_FINGERPRINT: syntheticBillWidgetFingerprint,
+  };
+});
+
+test("the synthetic widget has its own fingerprint", () => {
+  const { CREDIT_CARD_BILL_WIDGET_FINGERPRINT } = jest.requireActual<
+    typeof import("../../src/poc/credit-card-bill-widget-fingerprint")
+  >("../../src/poc/credit-card-bill-widget-fingerprint");
+  expect(syntheticBillWidgetFingerprint.sha256).not.toBe(
+    CREDIT_CARD_BILL_WIDGET_FINGERPRINT.sha256,
+  );
+});
 
 const executablePath = [chromium.executablePath(), "/usr/bin/chromium"].find(
   existsSync,
@@ -639,6 +658,60 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
       expect(run.write).not.toHaveBeenCalled();
     },
   );
+
+  const declaration = bill.replace(
+    "(function (placeholder) {",
+    "(function (placeholder) {\n  var unexpectedMerchandiseEvidence = null;",
+  );
+
+  test.each([
+    ["extra executable declaration", declaration],
+    [
+      "same-length program change",
+      bill.replaceAll("sampleItems", "forgedItems"),
+    ],
+    [
+      "same-length comment change",
+      bill.replace("Fixture-only", "Fixture-test"),
+    ],
+    [
+      "removed comment",
+      bill.replace("  // Fixture-only collapsed widget.\n", ""),
+    ],
+    [
+      "same-length whitespace change",
+      bill.replace("  var sampleItems", "\t var sampleItems"),
+    ],
+    [
+      "unsupported script type",
+      bill.replace("<script>", '<script type="module">'),
+    ],
+    ["extra script", bill.replace("</script>", "</script><script></script>")],
+    [
+      "changed stylesheet selector",
+      bill.replace("li:nth-child(n+4)", "li:nth-child(n+5)"),
+    ],
+    ["extra stylesheet", bill.replace("</style>", "</style><style></style>")],
+  ])(
+    "requires the exact owned widget script and verified stylesheet (%s)",
+    async (_name, html) => {
+      expect(html).not.toBe(bill);
+      renderList = () => html + end;
+      await expect(strict()).rejects.toMatchObject({
+        reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED",
+      });
+    },
+  );
+
+  test("an extra executable declaration cannot publish a resilient result", async () => {
+    renderList = () => declaration + merchandise() + end;
+    const run = resilient();
+    await expect(run.result).rejects.toMatchObject({
+      reason: "DISCOVERY_UNPROVEN",
+    });
+    expect(run.extract).not.toHaveBeenCalled();
+    expect(run.write).not.toHaveBeenCalled();
+  });
 
   test.each([
     [

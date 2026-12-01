@@ -1,24 +1,11 @@
 import { CREDIT_CARD_BILL_ASIN } from "../../src/poc/credit-card-bill-payment";
+import { syntheticBillWidgetScript } from "./credit-card-bill-widget";
 
 // Independently authored widget markup. Its classes and empty collapsed state
 // represent the observed roles. Every identity, amount and asset path is invented.
 const widgetStyle =
   ".yo-collapsible-actions__list > li:nth-child(n+4) { display: none; }" +
   ".yo-collapsible-actions--expanded .yo-collapsible-actions__list > li:nth-child(n+4) { display: list-item; }";
-const widgetScript = [
-  "(function (placeholder) {",
-  '  var sampleItems = placeholder.querySelectorAll(".yo-collapsible-actions__list > li");',
-  '  var sampleToggle = placeholder.querySelector(".yo-collapsible-actions__toggle");',
-  "  if (sampleToggle && sampleItems.length < 4) {",
-  '    sampleToggle.parentElement.classList.add("yo-collapsible-actions--expanded");',
-  '    sampleToggle.style.display = "none";',
-  "  }",
-  "  var sampleLink = placeholder.querySelector('.yo-collapsible-actions__expander a[data-action=\"a-expander-toggle\"]');",
-  '  if (sampleLink) sampleLink.addEventListener("click", function () {',
-  '    sampleToggle.parentElement.classList.toggle("yo-collapsible-actions--expanded");',
-  "  });",
-  "})(document.currentScript.parentElement);",
-].join("\n");
 
 export const billFixtureImage =
   "https://m.media-amazon.com/images/I/synthetic-bill.jpg";
@@ -78,7 +65,7 @@ export function creditCardBillCard(id: string, date: string): string {
     'data-action="a-expander-toggle" data-a-expander-toggle=\'{"allowLinkDefault":true,"expand_prompt":"More options","collapse_prompt":"See less"}\'>' +
     '<i class="a-icon a-icon-extender-expand"></i><span class="a-expander-prompt">More options</span>' +
     "</a></div></div></div><script>" +
-    widgetScript +
+    syntheticBillWidgetScript +
     "</script></div></div></section>"
   );
 }

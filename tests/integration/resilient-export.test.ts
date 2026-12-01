@@ -28,6 +28,15 @@ import {
   listOrdersWithCoverage,
 } from "../../src/poc/hardened-index-v3";
 
+jest.mock("../../src/poc/credit-card-bill-widget-fingerprint", () => {
+  const { syntheticBillWidgetFingerprint } = jest.requireActual<
+    typeof import("../helpers/credit-card-bill-widget")
+  >("../helpers/credit-card-bill-widget");
+  return {
+    CREDIT_CARD_BILL_WIDGET_FINGERPRINT: syntheticBillWidgetFingerprint,
+  };
+});
+
 const executablePath = [chromium.executablePath(), "/usr/bin/chromium"].find(
   existsSync,
 );
