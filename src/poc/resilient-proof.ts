@@ -39,6 +39,7 @@ export const EXCLUSION_REASONS = [
   "WALLET_FUNDING",
   "ALEXA_PLUS_UPGRADE",
   "FLIGHT_BOOKING",
+  "CREDIT_CARD_BILL_PAYMENT",
 ] as const;
 export interface CoveredIdentity {
   orderId: string;

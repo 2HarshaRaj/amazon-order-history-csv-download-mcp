@@ -12,6 +12,11 @@ import {
   type ResilientCliOptions,
 } from "../../src/poc/export-json";
 import { FLIGHT_SERVICE_ASIN } from "../../src/poc/flight-booking";
+import {
+  billFixtureImage,
+  billFixturePixel,
+  creditCardBillCard,
+} from "../helpers/credit-card-bill-card";
 import { ALEXA_UPGRADE } from "../../src/poc/digital-upgrade";
 import * as discovery from "../../src/poc/resilient-discovery";
 import * as discoveryProof from "../../src/poc/resilient-proof";
@@ -22,6 +27,15 @@ import {
   extractResilientOrder,
   listOrdersWithCoverage,
 } from "../../src/poc/hardened-index-v3";
+
+jest.mock("../../src/poc/credit-card-bill-widget-fingerprint", () => {
+  const { syntheticBillWidgetFingerprint } = jest.requireActual<
+    typeof import("../helpers/credit-card-bill-widget")
+  >("../helpers/credit-card-bill-widget");
+  return {
+    CREDIT_CARD_BILL_WIDGET_FINGERPRINT: syntheticBillWidgetFingerprint,
+  };
+});
 
 const executablePath = [chromium.executablePath(), "/usr/bin/chromium"].find(
   existsSync,
@@ -151,6 +165,13 @@ testBrowser("resilient producer with offline Chromium", () => {
     });
     await context.route("**/*", async (route) => {
       const url = new URL(route.request().url());
+      if (url.href === billFixtureImage) {
+        await route.fulfill({
+          contentType: "image/gif",
+          body: billFixturePixel,
+        });
+        return;
+      }
       requests.push(url);
       const reply = respond(url);
       await route.fulfill({
@@ -202,11 +223,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     respond = (url) =>
       isList(url) ? { html: card(1) + end } : conventional(url);
     const directory = await makeTestDirectory("resilient-close-");
-    const output = join(
-      directory,
-      "amazon-resilient-results",
-      batchId + ".json",
-    );
+    const output = join(directory, "amazon-resilient-results", batchId + ".json");
     const close = jest
       .spyOn(context, "close")
       .mockRejectedValueOnce(new Error("synthetic shutdown failure"));
@@ -406,7 +423,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     const testRun = run(recentWindow);
     const result = await testRun.promise;
     expect(result).toMatchObject({
-      schemaVersion: 2,
+      schemaVersion: 3,
       disposition: "complete",
       coverage: {
         filter: "last30",
@@ -1045,7 +1062,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     22000,
   );
 
-  test("coordinates all independently proven exclusion reasons without opening wallet or flight routes", async () => {
+  test("coordinates all independently proven exclusions without navigating wallet, flight or bill routes", async () => {
     const bind = (name: string) =>
       readFileSync(join(__dirname, "fixtures", name), "utf8")
         .replaceAll("2 October 2026", "2 September 2026")
@@ -1056,9 +1073,10 @@ testBrowser("resilient producer with offline Chromium", () => {
       isList(url)
         ? {
             html:
-              count(3) +
+              count(4) +
               wallet(30) +
               bind("flight-booking-card.html") +
+              creditCardBillCard(id(31), "2 September 2026") +
               bind("digital-upgrade-card.html"),
           }
         : { html: bind("digital-upgrade-detail.html") };
@@ -1067,14 +1085,16 @@ testBrowser("resilient producer with offline Chromium", () => {
       selected: 0,
       verified: 0,
       unresolved: 0,
-      excluded: 3,
+      excluded: 4,
       walletFunding: 1,
       alexaPlusUpgrade: 1,
       flightBooking: 1,
+      creditCardBillPayment: 1,
     });
     expect(result.exclusions.map((entry) => entry.reason)).toEqual([
       "WALLET_FUNDING",
       "FLIGHT_BOOKING",
+      "CREDIT_CARD_BILL_PAYMENT",
       "ALEXA_PLUS_UPGRADE",
     ]);
     expect(requests.filter(isDetails).map((url) => url.pathname)).toEqual([
@@ -1119,7 +1139,11 @@ testBrowser("resilient producer with offline Chromium", () => {
           };
     const directory = await makeTestDirectory("resilient-retail-fatal-");
     const reports = join(directory, "failure-reports");
-    const output = join(directory, "amazon-resilient-results", batchId + ".json");
+    const output = join(
+      directory,
+      "amazon-resilient-results",
+      batchId + ".json",
+    );
     const report = jest.fn((diagnostic: ResilientRetailDiagnostic) =>
       writeResilientRetailDiagnostic(diagnostic, reports),
     );

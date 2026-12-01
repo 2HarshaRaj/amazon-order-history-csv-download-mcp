@@ -110,6 +110,7 @@ browserTests("verified flight booking list exclusion", () => {
       r = await listed(1, undefined, undefined, trace);
     expect(r.orders.map((o) => o.orderId)).toEqual([purchaseId]);
     expect(r.audit).toEqual({
+      creditCardBillPaymentsExcluded: 0,
       flightBookingsExcluded: 1,
       digitalOrdersExcluded: 0,
       walletFundingExcluded: 0,
@@ -555,6 +556,7 @@ browserTests("verified flight booking list exclusion", () => {
       merchandise();
     const r = await listed();
     expect(r.audit).toEqual({
+      creditCardBillPaymentsExcluded: 0,
       flightBookingsExcluded: 1,
       digitalOrdersExcluded: 1,
       walletFundingExcluded: 1,

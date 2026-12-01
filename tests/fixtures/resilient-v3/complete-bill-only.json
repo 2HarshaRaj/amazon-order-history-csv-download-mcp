@@ -1,0 +1,47 @@
+{
+  "kind": "amazon-in-resilient-export",
+  "schemaVersion": 3,
+  "batchId": "01234567-89ab-4cde-8f01-234567891abc",
+  "disposition": "complete",
+  "window": {
+    "startDate": "2026-09-02",
+    "endDate": "2026-09-03"
+  },
+  "coverage": {
+    "filter": "year-2026",
+    "discoveryDate": "2026-09-15",
+    "termination": "YEAR_COUNT",
+    "pagesScanned": 1,
+    "pageLimit": 20,
+    "orderLimit": 50,
+    "pages": [
+      {
+        "page": 1,
+        "records": 1,
+        "cursor": null
+      }
+    ],
+    "declaredCount": 1,
+    "observedCount": 1,
+    "outsideWindowCount": 0
+  },
+  "selected": [],
+  "exclusions": [
+    {
+      "orderId": "111-0000000-0000003",
+      "orderDate": "2026-09-02",
+      "reason": "CREDIT_CARD_BILL_PAYMENT"
+    }
+  ],
+  "outcomes": [],
+  "counts": {
+    "selected": 0,
+    "verified": 0,
+    "unresolved": 0,
+    "excluded": 1,
+    "walletFunding": 0,
+    "alexaPlusUpgrade": 0,
+    "flightBooking": 0,
+    "creditCardBillPayment": 1
+  }
+}
