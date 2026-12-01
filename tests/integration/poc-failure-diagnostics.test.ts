@@ -106,11 +106,14 @@ function fakeBrowser(scenario: Scenario) {
       count: async () => (isCard || isSummary ? 1 : 0),
       nth: () => ({
         isVisible: async () => true,
-        // Ordinary synthetic card: new flight DOM read explicitly has no signal.
-        evaluate: async (_callback: unknown, args?: unknown) =>
-          args && typeof args === "object" && "asin" in args
-            ? { kind: "none" }
-            : false, // top-level card ownership
+        // The ordinary synthetic card has no bill or flight signals.
+        evaluate: async (_callback: unknown, args?: unknown) => {
+          if (args && typeof args === "object") {
+            if ("billType" in args) return "none";
+            if ("asin" in args) return { kind: "none" };
+          }
+          return false; // top-level card ownership
+        },
         locator: (nestedSelector: string) =>
           nestedSelector.includes("/uff/")
             ? { count: async () => 0 }

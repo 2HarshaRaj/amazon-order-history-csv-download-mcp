@@ -18,7 +18,7 @@ import {
 } from "./resilient-proof";
 
 export const RESILIENT_KIND = "amazon-in-resilient-export";
-export const RESILIENT_VERSION = 2;
+export const RESILIENT_VERSION = 3;
 export const RESILIENT_DIRECTORY = "amazon-resilient-results";
 export const BATCH_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -199,6 +199,7 @@ const resultSchema = z
         walletFunding: count,
         alexaPlusUpgrade: count,
         flightBooking: count,
+        creditCardBillPayment: count,
       })
       .strict(),
   })
@@ -384,7 +385,9 @@ export function validateResilientResult(
     exclusions.some((entry) =>
       entry.reason === "ALEXA_PLUS_UPGRADE"
         ? !entry.orderId.startsWith("D01-")
-        : !ID.test(entry.orderId),
+        : !ID.test(entry.orderId) ||
+          (entry.reason === "CREDIT_CARD_BILL_PAYMENT" &&
+            !/^\d{3}-\d{7}-\d{7}$/.test(entry.orderId)),
     ) ||
     counts.alexaPlusUpgrade > 1
   )
@@ -438,6 +441,8 @@ export function resultCounts(
       (e) => e.reason === "ALEXA_PLUS_UPGRADE",
     ).length,
     flightBooking: exclusions.filter((e) => e.reason === "FLIGHT_BOOKING")
+      .length,
+    creditCardBillPayment: exclusions.filter((e) => e.reason === "CREDIT_CARD_BILL_PAYMENT")
       .length,
   };
 }

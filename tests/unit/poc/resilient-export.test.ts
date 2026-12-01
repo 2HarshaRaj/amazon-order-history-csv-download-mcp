@@ -176,7 +176,7 @@ test("verified and unresolved outcomes have isolated traces and bind every selec
   });
   const result = await runResilientExport(options, d);
   expect(result).toMatchObject({
-    schemaVersion: 2,
+    schemaVersion: 3,
     kind: "amazon-in-resilient-export",
     batchId,
     disposition: "partial",
@@ -191,7 +191,7 @@ test("verified and unresolved outcomes have isolated traces and bind every selec
       },
       { ...summaries[2], status: "verified", order: { orderTotal: 10 } },
     ],
-    counts: { selected: 3, verified: 2, unresolved: 1, excluded: 0 },
+    counts: { selected: 3, verified: 2, unresolved: 1, excluded: 0, creditCardBillPayment: 0 },
   });
   expect(new Set(traces).size).toBe(3);
   expect(result).not.toHaveProperty("orders");

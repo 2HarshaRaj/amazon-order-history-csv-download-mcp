@@ -110,6 +110,7 @@ browserTests("narrow owner-approved digital upgrade exclusion", () => {
       result = await listed(trace);
     expect(result.orders.map((o) => o.orderId)).toEqual([purchaseId]);
     expect(result.audit).toEqual({
+      creditCardBillPaymentsExcluded: 0,
       flightBookingsExcluded: 0,
       digitalOrdersExcluded: 1,
       walletFundingExcluded: 0,
@@ -152,6 +153,7 @@ browserTests("narrow owner-approved digital upgrade exclusion", () => {
     const result = await listed();
     expect(result.orders).toHaveLength(1);
     expect(result.audit).toEqual({
+      creditCardBillPaymentsExcluded: 0,
       flightBookingsExcluded: 0,
       digitalOrdersExcluded: 1,
       walletFundingExcluded: 1,

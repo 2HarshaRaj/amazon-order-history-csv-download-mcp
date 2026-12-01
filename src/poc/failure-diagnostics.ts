@@ -107,6 +107,8 @@ const reasonCodeSchema = z.enum([
   "LIST_DIGITAL_UNVERIFIED",
   "LIST_FLIGHT_BOOKING_EXCLUDED",
   "LIST_FLIGHT_UNVERIFIED",
+  "LIST_CREDIT_CARD_BILL_PAYMENT_EXCLUDED",
+  "LIST_CREDIT_CARD_BILL_UNVERIFIED",
   "DATE_RANGE_UNSUPPORTED",
   "DETAIL_NAVIGATION_FAILED",
   "DETAIL_SELECTOR_MISSING",
@@ -664,7 +666,11 @@ export class FailureDiagnostics {
     this.events[this.events.length - 1].orderIndex = undefined;
   }
   listAudit(
-    reason: "LIST_DIGITAL_UPGRADE_EXCLUDED" | "LIST_FLIGHT_BOOKING_EXCLUDED" | "LIST_ORDER_UNRESOLVED",
+    reason:
+      | "LIST_DIGITAL_UPGRADE_EXCLUDED"
+      | "LIST_FLIGHT_BOOKING_EXCLUDED"
+      | "LIST_CREDIT_CARD_BILL_PAYMENT_EXCLUDED"
+      | "LIST_ORDER_UNRESOLVED",
     count: number,
   ): void {
     if (!Number.isSafeInteger(count) || count < 1) return;

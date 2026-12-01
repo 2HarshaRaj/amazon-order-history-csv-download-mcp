@@ -12,6 +12,7 @@ import {
   type ResilientCliOptions,
 } from "../../src/poc/export-json";
 import { FLIGHT_SERVICE_ASIN } from "../../src/poc/flight-booking";
+import { creditCardBillCard } from "../helpers/credit-card-bill-card";
 import { ALEXA_UPGRADE } from "../../src/poc/digital-upgrade";
 import * as discovery from "../../src/poc/resilient-discovery";
 import * as discoveryProof from "../../src/poc/resilient-proof";
@@ -406,7 +407,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     const testRun = run(recentWindow);
     const result = await testRun.promise;
     expect(result).toMatchObject({
-      schemaVersion: 2,
+      schemaVersion: 3,
       disposition: "complete",
       coverage: {
         filter: "last30",
@@ -1045,7 +1046,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     22000,
   );
 
-  test("coordinates all independently proven exclusion reasons without opening wallet or flight routes", async () => {
+  test("coordinates all independently proven exclusions without navigating wallet, flight or bill routes", async () => {
     const bind = (name: string) =>
       readFileSync(join(__dirname, "fixtures", name), "utf8")
         .replaceAll("2 October 2026", "2 September 2026")
@@ -1056,9 +1057,10 @@ testBrowser("resilient producer with offline Chromium", () => {
       isList(url)
         ? {
             html:
-              count(3) +
+              count(4) +
               wallet(30) +
               bind("flight-booking-card.html") +
+              creditCardBillCard(id(31), "2 September 2026") +
               bind("digital-upgrade-card.html"),
           }
         : { html: bind("digital-upgrade-detail.html") };
@@ -1067,14 +1069,16 @@ testBrowser("resilient producer with offline Chromium", () => {
       selected: 0,
       verified: 0,
       unresolved: 0,
-      excluded: 3,
+      excluded: 4,
       walletFunding: 1,
       alexaPlusUpgrade: 1,
       flightBooking: 1,
+      creditCardBillPayment: 1,
     });
     expect(result.exclusions.map((entry) => entry.reason)).toEqual([
       "WALLET_FUNDING",
       "FLIGHT_BOOKING",
+      "CREDIT_CARD_BILL_PAYMENT",
       "ALEXA_PLUS_UPGRADE",
     ]);
     expect(requests.filter(isDetails).map((url) => url.pathname)).toEqual([

@@ -1,0 +1,103 @@
+{
+  "kind": "amazon-in-resilient-export",
+  "schemaVersion": 3,
+  "batchId": "01234567-89ab-4cde-8f01-234567890abd",
+  "disposition": "partial",
+  "window": {
+    "startDate": "2026-09-02",
+    "endDate": "2026-09-15"
+  },
+  "coverage": {
+    "filter": "last30",
+    "discoveryDate": "2026-09-15",
+    "termination": "DISABLED_NEXT",
+    "pagesScanned": 2,
+    "pageLimit": 20,
+    "orderLimit": 50,
+    "pages": [
+      {
+        "page": 1,
+        "records": 2,
+        "cursor": null
+      },
+      {
+        "page": 2,
+        "records": 3,
+        "cursor": {
+          "kind": "page",
+          "value": 1
+        }
+      }
+    ],
+    "declaredCount": 5,
+    "observedCount": 5,
+    "outsideWindowCount": 1
+  },
+  "selected": [
+    {
+      "orderId": "111-0000000-0000001",
+      "orderDate": "2026-09-03"
+    },
+    {
+      "orderId": "111-0000000-0000002",
+      "orderDate": "2026-09-03"
+    }
+  ],
+  "exclusions": [
+    {
+      "orderId": "111-0000000-0000003",
+      "orderDate": "2026-09-02",
+      "reason": "CREDIT_CARD_BILL_PAYMENT"
+    },
+    {
+      "orderId": "111-0000000-0000004",
+      "orderDate": "2026-09-02",
+      "reason": "WALLET_FUNDING"
+    }
+  ],
+  "outcomes": [
+    {
+      "orderId": "111-0000000-0000001",
+      "orderDate": "2026-09-03",
+      "status": "verified",
+      "order": {
+        "orderId": "111-0000000-0000001",
+        "orderDate": "2026-09-03",
+        "orderTotal": 10,
+        "currency": "INR",
+        "orderUrl": "https://www.amazon.in/gp/your-account/order-details?orderID=111-0000000-0000001",
+        "extractedAt": "2026-09-15T00:00:00.000Z",
+        "items": [
+          {
+            "lineIndex": 0,
+            "asin": "B000000001",
+            "productName": "Invented item",
+            "quantity": 1,
+            "unitPrice": 10,
+            "itemTotal": 10,
+            "currency": "INR",
+            "extractionSource": "order-detail"
+          }
+        ],
+        "adjustments": []
+      }
+    },
+    {
+      "orderId": "111-0000000-0000002",
+      "orderDate": "2026-09-03",
+      "status": "unresolved",
+      "scope": "order",
+      "reason": "HFC_VOUCHER_UNSUPPORTED"
+    }
+  ],
+  "counts": {
+    "selected": 2,
+    "verified": 1,
+    "unresolved": 1,
+    "excluded": 2,
+    "walletFunding": 1,
+    "alexaPlusUpgrade": 0,
+    "flightBooking": 0,
+    "creditCardBillPayment": 1
+  }
+}

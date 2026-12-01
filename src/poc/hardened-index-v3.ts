@@ -24,6 +24,7 @@ import { classifyWalletFundingCard } from "./wallet-card-classification";
 import { listedOrderId } from "./order-identifiers";
 import { verifyDigitalUpgrade } from "./digital-upgrade";
 import { FlightBookingStatus, verifyFlightBookingCard } from "./flight-booking";
+import { unverifiedCreditCardBill, verifyCreditCardBillPaymentCard } from "./credit-card-bill-payment";
 
 const REGION = "in";
 const DOMAIN = "amazon.in";
@@ -373,6 +374,7 @@ type ListedCardKind = {
   flight?: "excluded" | "outside-window";
   flightRoute?: string;
   flightStatus?: FlightBookingStatus;
+  bill?: "excluded" | "outside-window";
   date: number;
   amount?: number;
 };
@@ -445,6 +447,15 @@ async function readCurrentOrderPage(
     if (!(await card.isVisible())) {
       if (selection?.proof && await card.evaluate((el, selector) =>
         !el.parentElement?.closest(selector), ORDER_CARD_SELECTOR)) unresolved();
+      if (!selection?.proof) {
+        // A hidden bill marker still requires proof. No hidden identity can satisfy it.
+        await verifyCreditCardBillPaymentCard(card, undefined, ORDER_CARD_SELECTOR)
+          .catch((error: unknown): never => {
+            diagnostics?.listCandidate();
+            diagnostics?.listAudit("LIST_ORDER_UNRESOLVED", 1);
+            throw error;
+          });
+      }
       continue;
     }
     diagnostics?.listCandidate();
@@ -507,6 +518,43 @@ async function readCurrentOrderPage(
     }
     dates.push(orderDateKey);
     diagnostics?.listCandidate({ orderId, orderDate: keyToIso(orderDateKey) });
+    const previousBill = cardKinds.get(orderId);
+    try {
+      if (await verifyCreditCardBillPaymentCard(card, orderId, ORDER_CARD_SELECTOR)) {
+        const evidence = cardEvidence ?? await readCardEvidence(card, orderId, ORDER_CARD_SELECTOR)
+          .catch((): never => { throw unverifiedCreditCardBill(); });
+        if (parseOrderIdFromText(evidence.header) !== orderId ||
+            parseOrderDateFromText(evidence.header) !== orderDateKey ||
+            !await verifyCreditCardBillPaymentCard(card, orderId, ORDER_CARD_SELECTOR))
+          throw unverifiedCreditCardBill();
+        if (known.has(orderId) || dedupe.has(orderId) || (previousBill &&
+            (!previousBill.bill || previousBill.date !== orderDateKey)))
+          throw new DiagnosticError(
+            "list", "LIST_DUPLICATE_CONFLICT", "Credit-card bill payment cards conflict.",
+          );
+        const inWindow = !selection ||
+          (orderDateKey >= selection.startKey && orderDateKey <= selection.endKey);
+        cardKinds.set(orderId, {
+          funding: false, bill: inWindow ? "excluded" : "outside-window", date: orderDateKey,
+        });
+        if (proof && inWindow)
+          proof.exclusions.push({ orderId, orderDate: keyToIso(orderDateKey), reason: "CREDIT_CARD_BILL_PAYMENT" });
+        if (!previousBill && inWindow)
+          diagnostics?.listAudit(
+            "LIST_CREDIT_CARD_BILL_PAYMENT_EXCLUDED",
+            [...cardKinds.values()].filter(kind => kind.bill === "excluded").length,
+          );
+        diagnostics?.listCandidate();
+        continue;
+      }
+      if (previousBill?.bill)
+        throw new DiagnosticError(
+          "list", "LIST_DUPLICATE_CONFLICT", "Credit-card bill payment classification changed.",
+        );
+    } catch (error) {
+      diagnostics?.listAudit("LIST_ORDER_UNRESOLVED", 1);
+      throw error;
+    }
     const previousFlight = cardKinds.get(orderId);
     let flight: Awaited<ReturnType<typeof verifyFlightBookingCard>>;
     try {
@@ -847,6 +895,7 @@ export async function listOrders(
   return {
     pagesScanned,
     audit: {
+      creditCardBillPaymentsExcluded: [...cardKinds.values()].filter(kind => kind.bill === "excluded").length,
       flightBookingsExcluded: [...cardKinds.values()].filter(kind => kind.flight === "excluded").length,
       digitalOrdersExcluded: [...cardKinds.values()].filter(kind => kind.digital === "excluded").length,
       walletFundingExcluded: [...cardKinds.values()].filter(kind => kind.funding).length,

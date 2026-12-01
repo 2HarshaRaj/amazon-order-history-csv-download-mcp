@@ -1,0 +1,40 @@
+{
+  "kind": "amazon-in-resilient-export",
+  "schemaVersion": 2,
+  "batchId": "01234567-89ab-4cde-8f01-234567890abc",
+  "disposition": "complete",
+  "window": {
+    "startDate": "2026-09-02",
+    "endDate": "2026-09-03"
+  },
+  "coverage": {
+    "filter": "year-2026",
+    "discoveryDate": "2026-09-15",
+    "termination": "EMPTY_YEAR",
+    "pagesScanned": 1,
+    "pageLimit": 20,
+    "orderLimit": 50,
+    "pages": [
+      {
+        "page": 1,
+        "records": 0,
+        "cursor": null
+      }
+    ],
+    "declaredCount": 0,
+    "observedCount": 0,
+    "outsideWindowCount": 0
+  },
+  "selected": [],
+  "exclusions": [],
+  "outcomes": [],
+  "counts": {
+    "selected": 0,
+    "verified": 0,
+    "unresolved": 0,
+    "excluded": 0,
+    "walletFunding": 0,
+    "alexaPlusUpgrade": 0,
+    "flightBooking": 0
+  }
+}

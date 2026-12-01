@@ -712,7 +712,8 @@ There is no generalized digital purchase adapter or change to the merchandise
 JSON contract, Amazon Now parsing, wallet proof, reconciliation or atomic output.
 
 The internal list result's aggregate `audit` reports `digitalOrdersExcluded`,
-`walletFundingExcluded`, `flightBookingsExcluded` and `unresolvedOrders`. These
+`walletFundingExcluded`, `flightBookingsExcluded`,
+`creditCardBillPaymentsExcluded` and `unresolvedOrders`. These
 counters are available to the
 owner-private monthly coverage audit and are not added to merchandise JSON.
 `LIST_DIGITAL_UPGRADE_EXCLUDED` counts unique verified exclusions; the first
@@ -882,16 +883,52 @@ background service. To delete evidence sooner, stop the exporter, open the
 `failure-<timestamp>-<UUID>.json` / `.json.tmp` files. Leave the sibling
 `browser-data` profile intact.
 
-### Opt-in resilient Amazon.in export (contract version 2, Issue #33)
+### Verified credit-card bill payment exclusions (Issue #40)
+
+Strict and resilient Amazon.in discovery share the same list-card check. The
+single verified presentation has one current owned header, placement date and
+numeric order identity. Its unique owned **View order details** link has the
+same Amazon.in origin, the `/pay/transaction-details` path, exactly one
+`orderId` matching the header and the fixed type `useCase=hfc_credit_card`.
+That transaction type is the independent bill-specific evidence. The observed
+public catalogue identity also has to match between the owned title and image
+links. The ordinary retail comparison used a different catalogue and a retail
+details action without the fixed bill type.
+
+The exact visible **Credit Card Bill** title, catalogue image, and unique
+**Pay Bill Again** button link must be current and share the verified owned
+body structure. The pay-again destination must have the observed Amazon Pay
+dashboard path shape. The producer reads its link attributes without opening
+the destination. Generic Amazon Pay routes, labels, amounts, artwork or
+matching generic catalogue links cannot establish this exclusion. Competing
+identity/type parameters, hidden or repeated bill signals, extra body controls
+or retail evidence fail closed with `LIST_CREDIT_CARD_BILL_UNVERIFIED` when
+bill proof is required. The verified layout includes a hidden no-op expander.
+Issuer, status and layout variants beyond this presentation remain unverified.
+An unexpected merchandise details redirect still fails the existing route guard.
+
+Verified in-window bills contribute one exclusion and use zero merchandise slots.
+Excluded-only pages continue discovery, and bill dates do not set the strict
+merchandise cutoff. Strict list discovery revalidates repeated appearances and
+counts a consistent identity once. Resilient coverage rejects repeated
+identities under its existing enumeration proof. An outside-window bill
+contributes only to resilient `outsideWindowCount`. Strict JSON keeps the
+existing metadata and merchandise document shape. Resilient v3 records the
+identity, date and reason in `exclusions` and increments
+`counts.creditCardBillPayment`. A bill never becomes a selected identity,
+outcome or merchandise fact. The internal count-only
+`LIST_CREDIT_CARD_BILL_PAYMENT_EXCLUDED` audit has no merchandise index or
+payment payload. Keep owner-private diagnostic and export files local.
+
+### Opt-in resilient Amazon.in export (contract version 3)
 
 The existing `export:poc` command defaults to strict all-or-nothing JSON. The
-resilient producer uses a separate envelope and is designed for the dependent
-[PAL Issue #306](https://github.com/2HarshaRaj/personal-automation-library/issues/306).
-PAL must pin version 2, bind the invocation, and validate the entire envelope
-before creating a legacy-shaped input from verified orders. Reject version 1
-because it used different coverage fields and cursor semantics. This
-repository does not implement PAL state, retries, synchronization or manual
-resolution.
+resilient producer uses a separate envelope. The matching PAL consumer changes
+are tracked in [PAL Issue #312](https://github.com/2HarshaRaj/personal-automation-library/issues/312).
+The v3 consumer must pin the reviewed producer tree, bind the invocation, and
+validate the entire envelope before projecting verified orders. Reject v2,
+earlier versions and malformed v3. The exit codes, status line, output
+directory and verified merchandise schema are the same as in v2.
 
 #### Invocation and exits
 
@@ -959,8 +996,8 @@ needed bounded indexes or counts after local inspection. Keep report files
 out of repositories and synced folders.
 
 The fatal status remains `AMAZON_RESILIENT_FATAL SYSTEMIC_FAILURE` with
-exit `1` and no new export. Validation, reconciliation, and the v2
-consumer contract are unchanged.
+exit `1` and no new export. The retail report does not change financial
+validation, reconciliation or the consumer envelope.
 
 #### Discovery and historical retry
 
@@ -977,7 +1014,7 @@ The bounded read-only inspection found matching records for one same-year
 14-day window in the recent, three-month and year listings. It confirmed
 that the recent filter included merchandise, Amazon Now, vouchers, wallet
 funding and flights. Exact trailing-period cutoffs, other accounts and
-cross-year rolling coverage remain unverified. Version 2 refuses cross-year
+cross-year rolling coverage remain unverified. This contract refuses cross-year
 requests with `ARGUMENT_INVALID`. A caller can split such a window into
 separate same-year requests at December 31 and January 1 and use each result
 only for its independently proven dates.
@@ -1059,23 +1096,23 @@ is `src/poc/resilient-contract.ts`.
 
 | Field | Contract |
 | --- | --- |
-| `kind`, `schemaVersion` | Exactly `"amazon-in-resilient-export"` and `2`. |
+| `kind`, `schemaVersion` | Exactly `"amazon-in-resilient-export"` and `3`. |
 | `batchId`, `disposition` | The invocation UUID v4 and either `"complete"` or `"partial"`, matching exit. |
 | `window` | Exactly `{startDate, endDate}`, bound to the invocation. |
 | `coverage` | Exactly `{filter, discoveryDate, termination, pagesScanned, pageLimit, orderLimit, pages, declaredCount, observedCount, outsideWindowCount}`. `filter` is `"last30"` or the exact `"year-YYYY"` bound to the window. `discoveryDate` is the invocation’s expected India date, formatted as `YYYY-MM-DD`. `pageLimit` is 20 and `orderLimit` matches the invocation. `declaredCount` is a nonnegative integer or `null`. Last 30 days requires a declared count and `DISABLED_NEXT`. |
 | `coverage.pages[]` | Sequential `{page, records, cursor}` beginning at displayed page 1 with a null cursor, including when the first URL explicitly has `page=0`. Later cursors are `{kind: "page" \| "startIndex", value: integer}`. Page cursors equal the displayed page number minus one. Only the year filter allows offset cursors, which equal ten times that position. `records` counts unique owned cards. A zero-record page is allowed only for a proven empty filter with one page, `declaredCount: 0`, and the filter’s required terminal proof. |
 | `selected[]` | Exactly `{orderId, orderDate}` for each in-window selected purchase, at most 49. IDs are canonical numeric Amazon IDs or UUIDs as read from Amazon. |
-| `exclusions[]` | Exactly `{orderId, orderDate, reason}`. Reasons are `WALLET_FUNDING`, `ALEXA_PLUS_UPGRADE`, and `FLIGHT_BOOKING`. The Alexa+ entry uses the recognized D01 identity and is limited to one. |
+| `exclusions[]` | Exactly `{orderId, orderDate, reason}`. Reasons are `WALLET_FUNDING`, `ALEXA_PLUS_UPGRADE`, `FLIGHT_BOOKING`, and `CREDIT_CARD_BILL_PAYMENT`. The Alexa+ entry uses the recognized D01 identity and is limited to one. Verified bill exclusions require numeric Amazon order IDs. |
 | `outcomes[]` | Exactly one of `{orderId, orderDate, status: "verified", order}` or `{orderId, orderDate, status: "unresolved", scope: "order", reason}` per selected identity. |
-| `counts` | Exactly `{selected, verified, unresolved, excluded, walletFunding, alexaPlusUpgrade, flightBooking}` with nonnegative integer counts. |
+| `counts` | Exactly `{selected, verified, unresolved, excluded, walletFunding, alexaPlusUpgrade, flightBooking, creditCardBillPayment}` with nonnegative integer counts. Every key is required even when zero. |
 
 The selected and excluded identity sets must be disjoint and unique. Outcome
 IDs and dates must equal the selected set, with one outcome per ID. Verified
 nested IDs and dates must equal the outer outcome. The sum of page record
 counts equals `observedCount`, which equals selected plus excluded plus
 `outsideWindowCount`. `pagesScanned` equals the page array length. Excluded
-counts equal the corresponding reason counts. Verified plus unresolved
-equals selected. Disposition is `partial` exactly when unresolved is positive.
+reason counts sum to `excluded`. Verified plus unresolved equals selected.
+Disposition is `partial` exactly when unresolved is positive.
 
 A verified `order` is exactly the existing single Order JSON record. It has
 `orderId`, `orderDate`, `orderTotal`, `currency`, optional `status: "cancelled"`,
@@ -1095,7 +1132,7 @@ path is /gp/your-account/order-details. The Now paths are
 `amazon-now-verified-line-total-only`, subject to its existing shape rules.
 Adjustments use `order-detail-summary` or `amazon-now-bill-summary`.
 
-Version 2 positively corroborates the modern conventional purchased-item
+Resilient mode positively corroborates the modern conventional purchased-item
 layout and each owned INR price. Legacy generic item/invoice fallbacks remain
 in strict mode. Unproven alternative normal item layouts fail globally in this
 version. The existing verified ordinary cancellation and Amazon Now monetary
@@ -1114,7 +1151,7 @@ the unresolved set stay outside that consumer.
 | Order | `HFC_VOUCHER_UNSUPPORTED` | Owned Google Play voucher and exact same-order HFC route reach the verified transaction-details presentation. Purchase facts remain unsupported. |
 | Order | `NOW_CANCELLATION_UNSUPPORTED` | Owned full cancellation reaches same-order Now tracking with a matching rendered identity and cancellation evidence. |
 | Order | `TOTAL_MISMATCH` | The existing per-order validator rejects reconciliation of returned, separately read facts. The same error from an extractor is fatal. |
-| Fatal | `ARGUMENT_INVALID` | Invalid CLI request, including version 2 cross-year requests or output binding. |
+| Fatal | `ARGUMENT_INVALID` | Invalid CLI request, including cross-year requests or output binding. |
 | Fatal | `AUTHENTICATION_REQUIRED` | Sign-in, an access challenge, or rejected authentication. |
 | Fatal | `DISCOVERY_UNPROVEN` | Missing or conflicting list facts or incomplete/ambiguous enumeration. |
 | Fatal | `ORDER_CAP_REACHED`, `PAGE_CAP_REACHED` | The positive coverage conditions could not be met within their bounds. |
@@ -1128,7 +1165,7 @@ the unresolved set stay outside that consumer.
 ```json
 {
   "kind": "amazon-in-resilient-export",
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "batchId": "01234567-89ab-4cde-8f01-234567890abc",
   "disposition": "complete",
   "window": {"startDate": "2026-09-02", "endDate": "2026-09-03"},
@@ -1141,7 +1178,7 @@ the unresolved set stay outside that consumer.
   "selected": [],
   "exclusions": [],
   "outcomes": [],
-  "counts": {"selected": 0, "verified": 0, "unresolved": 0, "excluded": 0, "walletFunding": 0, "alexaPlusUpgrade": 0, "flightBooking": 0}
+  "counts": {"selected": 0, "verified": 0, "unresolved": 0, "excluded": 0, "walletFunding": 0, "alexaPlusUpgrade": 0, "flightBooking": 0, "creditCardBillPayment": 0}
 }
 ```
 
@@ -1150,22 +1187,23 @@ the unresolved set stay outside that consumer.
 ```json
 {
   "kind": "amazon-in-resilient-export",
-  "schemaVersion": 2,
+  "schemaVersion": 3,
   "batchId": "01234567-89ab-4cde-8f01-234567890abd",
   "disposition": "partial",
   "window": {"startDate": "2026-09-02", "endDate": "2026-09-15"},
   "coverage": {
     "filter": "last30", "discoveryDate": "2026-09-15",
     "termination": "DISABLED_NEXT", "pagesScanned": 2, "pageLimit": 20, "orderLimit": 50,
-    "pages": [{"page": 1, "records": 2, "cursor": null}, {"page": 2, "records": 2, "cursor": {"kind": "page", "value": 1}}],
-    "declaredCount": 4, "observedCount": 4, "outsideWindowCount": 1
+    "pages": [{"page": 1, "records": 2, "cursor": null}, {"page": 2, "records": 3, "cursor": {"kind": "page", "value": 1}}],
+    "declaredCount": 5, "observedCount": 5, "outsideWindowCount": 1
   },
   "selected": [
     {"orderId": "111-0000000-0000001", "orderDate": "2026-09-03"},
     {"orderId": "111-0000000-0000002", "orderDate": "2026-09-03"}
   ],
   "exclusions": [
-    {"orderId": "111-0000000-0000003", "orderDate": "2026-09-02", "reason": "WALLET_FUNDING"}
+    {"orderId": "111-0000000-0000003", "orderDate": "2026-09-02", "reason": "CREDIT_CARD_BILL_PAYMENT"},
+    {"orderId": "111-0000000-0000004", "orderDate": "2026-09-02", "reason": "WALLET_FUNDING"}
   ],
   "outcomes": [
     {
@@ -1183,9 +1221,13 @@ the unresolved set stay outside that consumer.
       "scope": "order", "reason": "HFC_VOUCHER_UNSUPPORTED"
     }
   ],
-  "counts": {"selected": 2, "verified": 1, "unresolved": 1, "excluded": 1, "walletFunding": 1, "alexaPlusUpgrade": 0, "flightBooking": 0}
+  "counts": {"selected": 2, "verified": 1, "unresolved": 1, "excluded": 2, "walletFunding": 1, "alexaPlusUpgrade": 0, "flightBooking": 0, "creditCardBillPayment": 1}
 }
 ```
+
+The [synthetic compatibility fixtures](tests/fixtures/resilient-v3/README.md)
+include these examples, a complete bill-only result and rejection cases for v2
+and an inconsistent v3 count.
 
 An all-unresolved partial has the same shape with `verified: 0` and one local
 outcome for every selected order. For example, an enabled Next after page 20
@@ -1459,7 +1501,7 @@ Zod 4.6.7. Application schemas import `zod/v4` explicitly. The SDK bundles
 support for legacy schemas, so package inventory alone cannot establish
 which parser a request exercises. The stdio and producer smoke checks run
 with Zod v3 validation blocked. Keep the existing bounds before parsing
-browser data. The resilient envelope and exit contract remain version 2.
+browser data.
 
 The patched Hono Node adapter in the SDK dependency tree requires Node.js
 20 or newer. The Node 18-compatible adapter line still falls within
@@ -1476,7 +1518,7 @@ A fresh audit may report new findings. npm does not audit the bundled
 Chromium binary.
 
 For coordinated Windows catch-up, PAL validates the producer's reviewed
-root Git tree before it invokes the version 2 CLI. A dependency or lockfile
+root Git tree before it invokes the compatible producer CLI. A dependency or lockfile
 update requires a separate PAL compatibility pin review, even when the
 wire format is unchanged. Verify the final merged producer tree and
 validate the paired clean builds before any owner-approved deployment.
