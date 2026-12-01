@@ -1526,6 +1526,43 @@ parent and supported TypeScript versions before changing the tooling.
 A fresh audit may report new findings. npm does not audit the bundled
 Chromium binary.
 
+#### Windows `cross-spawn` remediation (Issue #42)
+
+The lockfile resolves `cross-spawn` to 7.1.0, the first patched 7.x release
+for CVE-2026-137199. The SDK 1.32.0, ESLint 8.57.1, and Jest's transitive
+Execa 5.1.1 all use the same installed copy. Their declared ranges accept
+7.1.0. The previous resolution was 7.0.6. The advisory concerns Windows
+applications that pass untrusted arguments to a batch-command launch through
+the affected spawning library. [GitHub security advisory](https://github.com/advisories/GHSA-ghv9-86vm-4v8m).
+
+The reviewed Windows coordinated launcher calls `node.exe`. Its coordinator
+starts the exporter through Node's built-in `execFile(process.execPath, ...)`.
+The producer's Windows ACL helper also uses built-in `execFile` to call
+`powershell.exe` with a fixed script and passes the directory as environment
+data. The MCP entry points use the SDK's server-side stdio transport. The
+SDK's **client-side** stdio transport imports `cross-spawn` to start a
+configured server. No call to that client transport or batch argument flow
+through it was identified in the reviewed producer or coordinated paths.
+Third-party MCP host behavior and other SDK client use remain outside this
+assessment. [Reviewed Windows launcher](https://github.com/2HarshaRaj/personal-automation-library/blob/8c3f46ee490332a175bd405f48c171fc2f7583d5/amazon-orders/windows/Invoke-AmazonOrdersCatchUp.ps1#L324-L345),
+[reviewed coordinator](https://github.com/2HarshaRaj/personal-automation-library/blob/8c3f46ee490332a175bd405f48c171fc2f7583d5/amazon-orders/src/coordinated-cli.js#L59-L70).
+
+The locked runtime audit reported zero findings after the update. The full
+audit reported these 13 development-only package entries. Tooling use can
+expose the findings when development or CI processes untrusted source,
+configuration, patterns, or cache files. The audited producer runtime tree
+does not contain these entries.
+
+| Severity | Packages and development exposure | Follow-up priority |
+| --- | --- | --- |
+| High (8 entries) | `brace-expansion`, `minimatch`, `picomatch`, and five dependent TypeScript ESLint entries. Lint and test discovery can reach glob matching or expansion. Crafted paths or patterns can affect matching or availability. | Prioritize a coordinated tooling update for untrusted branch and CI jobs. |
+| High (3 entries) | `browserslist`, `flatted`, and `js-yaml` through compilation targets, lint caches, and lint or coverage configuration. Custom browser stats, cache data, and YAML configuration are relevant inputs. | Prioritize where jobs consume contributor-controlled config or shared caches. |
+| Moderate (1 entry) | `baseline-browser-mapping` in the Browserslist toolchain. Invalid inputs can terminate that development process. | Update with Browserslist. |
+| Low (1 entry) | `@babel/core` in test transformations. Source map references in untrusted source can affect development file reads. | Update with Jest and Babel. Review jobs that process untrusted source with access to secrets. |
+
+The audit inventories known advisories at the time of the check. The source
+review and offline probes cover the entry points described here.
+
 For coordinated Windows catch-up, PAL validates the producer's reviewed
 root Git tree before it invokes the compatible producer CLI. A dependency or lockfile
 update requires a separate PAL compatibility pin review, even when the
