@@ -895,17 +895,26 @@ public catalogue identity also has to match between the owned title and image
 links. The ordinary retail comparison used a different catalogue and a retail
 details action without the fixed bill type.
 
-The exact visible **Credit Card Bill** title, catalogue image, and unique
-**Pay Bill Again** button link must be current and share the verified owned
-body structure. The pay-again destination must have the observed Amazon Pay
-dashboard path shape. The producer reads its link attributes without opening
-the destination. Generic Amazon Pay routes, labels, amounts, artwork or
-matching generic catalogue links cannot establish this exclusion. Competing
-identity/type parameters, hidden or repeated bill signals, extra body controls
-or retail evidence fail closed with `LIST_CREDIT_CARD_BILL_UNVERIFIED` when
-bill proof is required. The verified layout includes a hidden no-op expander.
-Issuer, status and layout variants beyond this presentation remain unverified.
-An unexpected merchandise details redirect still fails the existing route guard.
+The owned card must account for every nonempty text node, image and control.
+The header has one placement date, one rupee total summary, the matching
+order ID, and the details action. The observed details query includes the
+fixed `HFC_ORDER_HISTORY` ingress. The body has the exact **Credit Card Bill**
+title, one paired catalogue image with its fixed accessibility label, one
+masked descriptor in the slot directly below the title, and one **Pay Bill
+Again** button link. The pay-again destination must have the observed Amazon
+Pay dashboard path shape. The producer inspects link attributes without
+opening either destination.
+
+The only supported hidden control is the observed no-op **More options**
+expander with an empty collapsed panel and its scoped stylesheet and script.
+Visible and hidden text beyond the verified roles, additional imagery or
+controls anywhere in the card, and any nested unowned content fail closed
+with `LIST_CREDIT_CARD_BILL_UNVERIFIED` when bill proof is required. The
+masked descriptor is checked in memory for the observed format. Its issuer
+token and masked digits are neither returned nor logged. The transaction
+type, exact identity and catalogue binding remain necessary to establish
+exclusion. Other issuer, status and layout variants remain unverified. The
+existing retail route guard still rejects an unexpected details redirect.
 
 Verified in-window bills contribute one exclusion and use zero merchandise slots.
 Excluded-only pages continue discovery, and bill dates do not set the strict

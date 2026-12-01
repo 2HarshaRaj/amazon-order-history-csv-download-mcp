@@ -15,7 +15,11 @@ import {
   listOrdersWithCoverage,
 } from "../../src/poc/hardened-index-v3";
 import * as discoveryProof from "../../src/poc/resilient-proof";
-import { creditCardBillCard } from "../helpers/credit-card-bill-card";
+import {
+  billFixtureImage,
+  billFixturePixel,
+  creditCardBillCard,
+} from "../helpers/credit-card-bill-card";
 
 const executablePath = [chromium.executablePath(), "/usr/bin/chromium"].find(
   existsSync,
@@ -108,6 +112,13 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
     });
     await context.route("**/*", async (route) => {
       const url = new URL(route.request().url());
+      if (url.href === billFixtureImage) {
+        await route.fulfill({
+          contentType: "image/gif",
+          body: billFixturePixel,
+        });
+        return;
+      }
       requests.push(url);
       if (url.pathname === "/your-orders/orders") {
         await route.fulfill({
@@ -525,15 +536,17 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
     [
       "duplicate header identity evidence",
       bill.replace(
-        "<div>Total",
-        "<span hidden>Order # " + billId + "</span><div>Total",
+        '<div class="order-header">',
+        '<div class="order-header"><span hidden>Order # ' + billId + "</span>",
       ),
     ],
     [
       "duplicate header date evidence",
       bill.replace(
-        "<div>Total",
-        "<span hidden>Order placed " + date + "</span><div>Total",
+        '<div class="order-header">',
+        '<div class="order-header"><span hidden>Order placed ' +
+          date +
+          "</span>",
       ),
     ],
     [
@@ -554,6 +567,123 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
       "/your-orders/orders",
     ]);
   });
+
+  const bodyStart = '<div class="a-fixed-right-grid-inner">';
+  const inBody = (html: string): string =>
+    bill.replace(bodyStart, bodyStart + html);
+  const outsideBody = (html: string): string =>
+    bill.replace("</section>", html + "</section>");
+  const extraImage =
+    '<img alt="Invented merchandise" src="' + billFixtureImage + '">';
+  const mixedContent: Array<[string, string]> = [
+    ["visible unlinked image", inBody(extraImage)],
+    ["hidden unlinked image", inBody("<span hidden>" + extraImage + "</span>")],
+    [
+      "visible merchandise description",
+      inBody("<span>Invented cotton notebook cover</span>"),
+    ],
+    [
+      "hidden merchandise description",
+      inBody("<span hidden>Invented cotton notebook cover</span>"),
+    ],
+    ["quantity text", inBody("<span>Qty: 3</span>")],
+    ["unit price text", inBody("<span hidden>Unit price: INR 21.00</span>")],
+    ["item total text", inBody("<span>Item total: INR 63.00</span>")],
+    [
+      "extra header control",
+      bill.replace(
+        "View order details</a>",
+        "View order details</a><button>Invented support action</button>",
+      ),
+    ],
+    [
+      "extra outside-body control",
+      outsideBody("<button hidden>Invented optional action</button>"),
+    ],
+    [
+      "unowned nested merchandise",
+      outsideBody(
+        '<div class="order-card"><span>Invented camping lamp</span>' +
+          extraImage +
+          "</div>",
+      ),
+    ],
+    [
+      "merchandise inside inert decoration",
+      bill.replace(
+        "More options</span>",
+        "Invented notebook; Qty: 2; INR 9.00</span>",
+      ),
+    ],
+  ];
+
+  test.each(mixedContent)(
+    "rejects the reproduced mixed content before exclusion in strict mode (%s)",
+    async (_name, html) => {
+      renderList = () => html + end;
+      await expect(strict()).rejects.toMatchObject({
+        reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED",
+      });
+    },
+  );
+
+  test.each(mixedContent)(
+    "publishes nothing for the reproduced mixed content (%s)",
+    async (_name, html) => {
+      renderList = () => html + merchandise() + end;
+      const run = resilient();
+      await expect(run.result).rejects.toMatchObject({
+        reason: "DISCOVERY_UNPROVEN",
+      });
+      expect(run.extract).not.toHaveBeenCalled();
+      expect(run.write).not.toHaveBeenCalled();
+    },
+  );
+
+  test.each([
+    [
+      "non-bill description",
+      bill.replace("Demo **** 0000 - Credit Card", "Invented notebook"),
+    ],
+    [
+      "syntactically valid descriptor in a non-verified slot",
+      inBody("<div>Demo **** 0000 - Credit Card</div>"),
+    ],
+    [
+      "extra accessible image text",
+      bill.replace("hfc-product-image", "Invented notebook"),
+    ],
+    [
+      "extra text in the collapsed panel",
+      bill.replace(
+        'aria-expanded="false" style="display:none"></div>',
+        'aria-expanded="false" style="display:none">Invented notebook</div>',
+      ),
+    ],
+    [
+      "unverified transaction ingress",
+      bill.replace("HFC_ORDER_HISTORY", "SYNTHETIC_OTHER"),
+    ],
+    [
+      "mixed picture metadata",
+      bill.replace("display: none;", "display: none; background: red;"),
+    ],
+    [
+      "unexplained non-rendered script text",
+      bill.replace(
+        "(function (placeholder) {",
+        "(function (placeholder) { /* Invented merchandise */",
+      ),
+    ],
+  ])(
+    "rejects unsupported evidence in the verified presentation (%s)",
+    async (_name, html) => {
+      renderList = () => html + end;
+      await expect(strict()).rejects.toMatchObject({
+        reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED",
+      });
+    },
+  );
 
   test("fatal bill discovery cannot publish a resilient result", async () => {
     renderList = () =>

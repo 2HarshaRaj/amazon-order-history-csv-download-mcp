@@ -12,7 +12,11 @@ import {
   type ResilientCliOptions,
 } from "../../src/poc/export-json";
 import { FLIGHT_SERVICE_ASIN } from "../../src/poc/flight-booking";
-import { creditCardBillCard } from "../helpers/credit-card-bill-card";
+import {
+  billFixtureImage,
+  billFixturePixel,
+  creditCardBillCard,
+} from "../helpers/credit-card-bill-card";
 import { ALEXA_UPGRADE } from "../../src/poc/digital-upgrade";
 import * as discovery from "../../src/poc/resilient-discovery";
 import * as discoveryProof from "../../src/poc/resilient-proof";
@@ -152,6 +156,13 @@ testBrowser("resilient producer with offline Chromium", () => {
     });
     await context.route("**/*", async (route) => {
       const url = new URL(route.request().url());
+      if (url.href === billFixtureImage) {
+        await route.fulfill({
+          contentType: "image/gif",
+          body: billFixturePixel,
+        });
+        return;
+      }
       requests.push(url);
       const reply = respond(url);
       await route.fulfill({
@@ -203,11 +214,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     respond = (url) =>
       isList(url) ? { html: card(1) + end } : conventional(url);
     const directory = await makeTestDirectory("resilient-close-");
-    const output = join(
-      directory,
-      "amazon-resilient-results",
-      batchId + ".json",
-    );
+    const output = join(directory, "amazon-resilient-results", batchId + ".json");
     const close = jest
       .spyOn(context, "close")
       .mockRejectedValueOnce(new Error("synthetic shutdown failure"));
@@ -1123,7 +1130,11 @@ testBrowser("resilient producer with offline Chromium", () => {
           };
     const directory = await makeTestDirectory("resilient-retail-fatal-");
     const reports = join(directory, "failure-reports");
-    const output = join(directory, "amazon-resilient-results", batchId + ".json");
+    const output = join(
+      directory,
+      "amazon-resilient-results",
+      batchId + ".json",
+    );
     const report = jest.fn((diagnostic: ResilientRetailDiagnostic) =>
       writeResilientRetailDiagnostic(diagnostic, reports),
     );
