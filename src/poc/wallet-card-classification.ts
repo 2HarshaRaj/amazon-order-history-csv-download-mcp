@@ -102,7 +102,7 @@ export async function classifyWalletFundingCard(
           root.querySelector(
             '[data-component="purchasedItems"], [data-component="itemTitle"], [data-component="unitPrice"], [data-component="quantity"]',
           ) ||
-          nodes.some(el => {
+          nodes.some((el) => {
             const asin = el.getAttribute("data-asin");
             return !!asin && (!owned(el) || asin !== walletAsin);
           }) ||
@@ -112,6 +112,16 @@ export async function classifyWalletFundingCard(
         )
           return false;
 
+        const keyName = (key: string): string =>
+          key.toLowerCase().replace(/[-_]/g, "");
+        const inspectedPath = (path: string): string => {
+          try {
+            return decodeURIComponent(path);
+          } catch {
+            return path;
+          }
+        };
+        const productPath = /\/(?:dp|gp\/product|gp\/aw\/d)\/([^/]+)/i;
         let titles = 0;
         let serviceRoutes = 0;
         for (const link of Array.from(root.querySelectorAll("a[href]"))) {
@@ -121,10 +131,7 @@ export async function classifyWalletFundingCard(
           try {
             url = new URL(href, root.ownerDocument.URL);
           } catch {
-            if (
-              title === walletTitle ||
-              /\/(?:dp|gp\/product|gp\/aw\/d)\//i.test(href)
-            )
+            if (title === walletTitle || productPath.test(inspectedPath(href)))
               return false;
             continue;
           }
@@ -134,35 +141,44 @@ export async function classifyWalletFundingCard(
             !url.username &&
             !url.password &&
             !url.port;
+          const path = inspectedPath(url.pathname);
+          const keys = [...url.searchParams.keys()].map(keyName);
           const orderIds = [...url.searchParams].filter(([key]) =>
-            /^order[-_]?id$/i.test(key),
+            ["orderid", "ordernumber"].includes(keyName(key)),
           );
           if (
             orderIds.length &&
             (!amazon || orderIds.length !== 1 || orderIds[0][1] !== expected)
           )
             return false;
-          if (url.pathname === "/pay/transaction-details") {
+          if (path.toLowerCase() === "/pay/transaction-details") {
             serviceRoutes++;
             if (
+              url.pathname !== "/pay/transaction-details" ||
               !owned(link) ||
               !current(link) ||
-              orderIds.length !== 1 ||
-              url.searchParams.getAll("ingress").join(",") !==
-                "WALLET_ORDER_HISTORY" ||
-              url.searchParams.getAll("useCase").join(",") !==
-                "wallet_add_money"
+              url.searchParams.get("orderId") !== expected ||
+              keys.filter((key) => key === "ingress").length !== 1 ||
+              url.searchParams.get("ingress") !== "WALLET_ORDER_HISTORY" ||
+              keys.filter((key) =>
+                ["usecase", "transactiontype", "paymenttype", "type"].includes(
+                  key,
+                ),
+              ).length !== 1 ||
+              url.searchParams.get("useCase") !== "wallet_add_money"
             )
               return false;
           }
-          const product = /\/(?:dp|gp\/product|gp\/aw\/d)\/([^/]+)/i.exec(
-            url.pathname,
-          );
+          const product = productPath.exec(path);
           if (!product) {
             if (title === walletTitle) return false;
             continue;
           }
-          if (!amazon || !owned(link) || product[1] !== walletAsin)
+          if (
+            !amazon ||
+            !owned(link) ||
+            product[1].toUpperCase() !== walletAsin
+          )
             return false;
           if (
             Array.from(link.querySelectorAll("img[alt]")).some((image) => {

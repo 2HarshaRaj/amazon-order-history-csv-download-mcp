@@ -519,6 +519,9 @@ linked to the Amazon.in wallet catalogue entry and a unique matching order ID
 and placed date. A declared wallet transaction link must agree with that
 identity and identify the wallet add-money service. The failed card used the
 same wallet catalogue entry and owning-card identity as the successful cards.
+Product paths are decoded before checking the catalogue, including paths for
+additional merchandise. Duplicate or conflicting order identity and transaction
+type query aliases block exclusion.
 The proof is independent of action controls and payment outcome. The classifier
 reads the order list only.
 

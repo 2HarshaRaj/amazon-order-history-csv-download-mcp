@@ -153,6 +153,25 @@ browserTests("verified wallet funding classification", () => {
     expect(requests).toEqual(["/your-orders/orders"]);
   });
 
+  test.each([
+    ["successful", currentWallet, "/%64p/B01LTHND2%4F"],
+    ["failed", failedWallet, "/gp%2Fproduct%2Fb01lthnd2o"],
+  ])("excludes %s wallet cards with encoded catalogue links", async (_label, fixture, path) => {
+    expect(await parse(fixture.replaceAll("/dp/B01LTHND2O", path))).toEqual([]);
+    expect(requests).toEqual(["/your-orders/orders"]);
+  });
+
+  test.each([
+    "/%64p/B0FAKE0099",
+    "/gp%2Fproduct%2FB0FAKE0099",
+    "/gp/aw/%64/B0FAKE0099",
+  ])("retains mixed merchandise with an encoded catalogue link %s", async (path) => {
+    const mixed = failedWallet
+      .replace("</header>", "<div>Total ₹17.00</div></header>")
+      .replace("</article>", `<a href="${path}">Invented product</a></article>`);
+    expect((await parse(mixed)).map(order => order.orderId)).toEqual([walletId]);
+  });
+
   test.each(["Payment failed", "Payment pending", "Cancelled", "Refunded"])(
     "excludes a verified %s wallet card before detail requests",
     async (status) => {
@@ -172,6 +191,13 @@ browserTests("verified wallet funding classification", () => {
     ["conflicting action identity", "/spr/returns/cart?orderId=" + walletId, "/spr/returns/cart?orderId=" + otherId],
     ["duplicate details identity", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;orderId=" + walletId],
     ["conflicting service", "wallet_add_money", "boson_flights"],
+    ["conflicting transaction type alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;Transaction_Type=boson_flights"],
+    ["duplicate use-case alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;use-case=wallet_add_money"],
+    ["conflicting payment type alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;payment%2Dtype=boson_flights"],
+    ["conflicting generic type alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;TYPE=boson_flights"],
+    ["conflicting order number alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;Order_Number=" + otherId],
+    ["conflicting encoded order number on an action", "/spr/returns/cart?orderId=" + walletId, "/spr/returns/cart?orderId=" + walletId + "&amp;order%2Dnumber=" + otherId],
+    ["encoded transaction route with a conflicting type", "/pay/transaction-details?", "/pay/%74ransaction-details?transaction_type=boson_flights&amp;"],
     ["foreign service", "/pay/transaction-details", "https://example.invalid/pay/transaction-details"],
     ["hidden service", 'href="/pay/transaction-details', 'hidden href="/pay/transaction-details'],
     ["duplicate product title", 'class="yohtmlc-product-title">', 'class="yohtmlc-product-title"><a hidden href="/dp/B01LTHND2O">Amazon Pay Wallet</a>'],
