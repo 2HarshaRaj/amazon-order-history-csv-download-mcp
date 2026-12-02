@@ -90,7 +90,7 @@ export async function verifyResilientRetailItems(
       if (representation === "visual") {
         // Check the text box as well as ancestor styles. aria-hidden on the
         // visual leaf does not make its price invisible.
-        if (getComputedStyle(el).color === "rgba(0, 0, 0, 0)") return false;
+        if (/^rgba\(.+,\s*0\)$/.test(getComputedStyle(el).color)) return false;
         const range = document.createRange();
         range.selectNodeContents(el);
         const rect = range.getBoundingClientRect();
@@ -189,7 +189,10 @@ export async function verifyResilientRetailItems(
       let values: string[];
       const paired = price.querySelector(
         '.a-price .a-offscreen,.a-price [aria-hidden="true"]',
-      ) || price.querySelector(".a-price.a-text-price > :nth-child(2)");
+      ) || Array.from(price.querySelectorAll(".a-price.a-text-price")).some(
+        (wrapper) => Array.from(wrapper.children)
+          .filter((child) => format.test(text(child))).length > 1,
+      );
       if (paired) {
         // Account for every child and text node in both owning elements. A
         // malformed pair must not fall through to the single-price reader.

@@ -177,6 +177,9 @@ testBrowser("resilient retail proof in offline Chromium", () => {
     ).resolves.toBeUndefined();
     await expect(verify(container(title + price))).resolves.toBeUndefined();
     await expect(verify(container(title + pricePair("<span>₹9.25</span>")))).resolves.toBeUndefined();
+    await expect(
+      verify(container(title + pricePair("<span>₹</span><span>9</span><span>.25</span>"))),
+    ).resolves.toBeUndefined();
   });
 
   test("accepts the reproduced pair with Chromium-computed opacity and a rendered ARIA-hidden leaf", async () => {
@@ -200,6 +203,7 @@ testBrowser("resilient retail proof in offline Chromium", () => {
     ["nested markup", visual.replace("₹9.25", "<span>₹9.25</span>"), "RETAIL_PRICE_PAIR_STRUCTURE"],
     ["display none", visual.replace("<span ", '<span style="display:none" '), "RETAIL_PRICE_PAIR_NOT_CURRENT"],
     ["zero opacity", visual.replace("<span ", '<span style="opacity:0" '), "RETAIL_PRICE_PAIR_NOT_CURRENT"],
+    ["transparent text", visual.replace("<span ", '<span style="color:rgba(20,30,40,0)" '), "RETAIL_PRICE_PAIR_NOT_CURRENT"],
     ["hidden attribute", visual.replace("<span ", '<span hidden '), "RETAIL_PRICE_PAIR_NOT_CURRENT"],
     ["hidden by clipping", visual.replace("<span ", '<span style="display:inline-block;overflow:hidden;width:0" '), "RETAIL_PRICE_PAIR_NOT_CURRENT"],
     ["struck by CSS", visual.replace("<span ", '<span style="text-decoration:line-through" '), "RETAIL_PRICE_PAIR_NOT_CURRENT"],
@@ -222,5 +226,12 @@ testBrowser("resilient retail proof in offline Chromium", () => {
     await mismatch(item, "RETAIL_QUANTITY_MISMATCH");
     await mismatch({ ...item, quantity: 2, unitPrice: { ...money, amount: 9.26 } }, "RETAIL_PRICE_MISMATCH");
     await mismatch({ ...item, quantity: 2, unitPrice: { ...money, currency: "USD" } }, "RETAIL_PRICE_MISMATCH");
+  });
+
+  test("rejects duplicated complete prices when both accessibility markers are missing", async () => {
+    const error: unknown = await verify(container(title + pricePair("<span>₹9.25</span><span>₹9.25</span>")))
+      .catch((failure: unknown) => failure);
+    if (!(error instanceof ResilientExportError)) throw new Error("Expected export failure");
+    expect(getResilientRetailDiagnostic(error)).toMatchObject({ reason: "RETAIL_PRICE_PAIR_STRUCTURE" });
   });
 });
