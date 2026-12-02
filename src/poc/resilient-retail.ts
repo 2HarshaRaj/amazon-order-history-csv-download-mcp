@@ -144,6 +144,7 @@ export async function readResilientRetailItems(
 ): Promise<RetailItem[]> {
   const proof = await page.evaluate(
     ({ rowLimit, textLimit, valueLimit }): RetailSnapshot => {
+      const rawTextLimit = 16000;
       const region = '[data-component="purchasedItems"]';
       const titleSelector = '[data-component="itemTitle"]';
       const quantitySelector = '[data-component="quantity"], .od-item-view-qty';
@@ -161,9 +162,19 @@ export async function readResilientRetailItems(
       const historical =
         's,del,strike,.a-text-strike,[data-a-strike="true"],[data-component="originalPrice"],[data-component="listPrice"]';
       const unassignedFact =
-        /^(?:qty|quantity)\b|^(?:line total|item total|unit price)\b|^(?:₹|INR\b|[$€£])\s*\d/i;
+        /^\s*(?:(?:qty|quantity)\b|(?:line\s+total|item\s+total|unit\s+price)\b|(?:₹|INR\b|[$€£])\s*\d)/i;
       const normalize = (text: string): string =>
         text.replace(/\s+/g, " ").trim();
+      const evidenceWalker = (root: Element): TreeWalker =>
+        document.createTreeWalker(
+          root,
+          NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+          (node) =>
+            node instanceof Element &&
+            node.matches("script,style,template,noscript")
+              ? NodeFilter.FILTER_REJECT
+              : NodeFilter.FILTER_ACCEPT,
+        );
       const styles = new Map<Element, CSSStyleDeclaration>();
       const style = (node: Element): CSSStyleDeclaration => {
         const cached = styles.get(node);
@@ -235,20 +246,6 @@ export async function readResilientRetailItems(
         return right > left && bottom > top;
       };
 
-      // Bound the work before querying or walking individual row fields.
-      const walker = document.createTreeWalker(
-        document.body,
-        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-      );
-      let count = 0;
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        if (
-          ++count > 24000 ||
-          (node.nodeType === Node.TEXT_NODE &&
-            (node.nodeValue?.length ?? 0) > 16000)
-        )
-          return { reason: "RETAIL_SCOPE_LIMIT" };
-      }
       const containers = Array.from(document.querySelectorAll(region));
       const scope = { containerCount: Math.min(containers.length, rowLimit) };
       if (!containers.length)
@@ -261,11 +258,18 @@ export async function readResilientRetailItems(
         return { ...scope, reason: "RETAIL_SCOPE_LIMIT" };
       const rows: Element[] = [];
       const rowOwners = new Set<Element>();
+      let scopeNodes = 0;
       for (const container of containers) {
         if (!current(container, "scope"))
           return { ...scope, reason: "RETAIL_CONTAINER_NOT_CURRENT" };
         if (container.parentElement?.closest(region))
           return { ...scope, reason: "RETAIL_CONTAINER_NESTED" };
+        // Bound the merchandise traversal independently of unrelated page content.
+        const evidence = evidenceWalker(container);
+        while (evidence.nextNode()) {
+          if (++scopeNodes > 24000)
+            return { ...scope, reason: "RETAIL_SCOPE_LIMIT" };
+        }
         if (
           container.closest(
             '.order-card,.js-order-card,[data-component="orderCard"],#od-subtotals,[role="dialog"],.a-popover',
@@ -320,19 +324,17 @@ export async function readResilientRetailItems(
           expectedCount: 0,
         };
       for (const container of containers) {
-        const textNodes = document.createTreeWalker(
-          container,
-          NodeFilter.SHOW_TEXT,
-        );
+        const textNodes = evidenceWalker(container);
         for (
           let node = textNodes.nextNode();
           node;
           node = textNodes.nextNode()
         ) {
           if (
+            node.nodeType === Node.TEXT_NODE &&
             node.parentElement &&
             !owner(node.parentElement) &&
-            unassignedFact.test(normalize(node.nodeValue ?? ""))
+            unassignedFact.test(node.nodeValue ?? "")
           )
             return {
               ...rowScope,
@@ -353,6 +355,10 @@ export async function readResilientRetailItems(
         let omitted = roots.length > valueLimit;
         let roleConflict = false;
         const keep = (raw: string): void => {
+          if (raw.length > rawTextLimit) {
+            omitted = true;
+            return;
+          }
           const value = normalize(raw);
           if (!value) return;
           if (values.length >= valueLimit || value.length > textLimit)
@@ -399,10 +405,7 @@ export async function readResilientRetailItems(
           }
           const accessible = new Map<Element, TextStream>();
           const visual: TextStream = { text: "" };
-          const content = document.createTreeWalker(
-            root,
-            NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-          );
+          const content = evidenceWalker(root);
           for (let node: Node | null = root; node; node = content.nextNode()) {
             const element =
               node.nodeType === Node.ELEMENT_NODE
@@ -421,6 +424,10 @@ export async function readResilientRetailItems(
               node.nodeType === Node.ELEMENT_NODE
                 ? " "
                 : (node.nodeValue ?? "");
+            if (raw.length > rawTextLimit) {
+              omitted = true;
+              break;
+            }
             const screenReader = element.closest(".a-offscreen");
             if (screenReader && root.contains(screenReader)) {
               if (raw.trim() && !current(element, "accessible")) blocked++;
@@ -483,18 +490,17 @@ export async function readResilientRetailItems(
           return { ...context, reason: "RETAIL_TITLE_NOT_CURRENT" };
         if (candidates[0].querySelector(roles))
           return { ...context, reason: "RETAIL_FIELDS_UNOWNED" };
-        const name = normalize((title as HTMLElement).innerText ?? "");
-        if (!name || name.length > 300)
-          return { ...context, reason: "RETAIL_TITLE_EMPTY" };
-        const titleText = document.createTreeWalker(
-          title,
-          NodeFilter.SHOW_TEXT,
-        );
+        const titleText = evidenceWalker(title);
+        let titleLength = 0;
         for (
           let node = titleText.nextNode();
           node;
           node = titleText.nextNode()
         ) {
+          if (node.nodeType !== Node.TEXT_NODE) continue;
+          titleLength += node.nodeValue?.length ?? 0;
+          if (titleLength > rawTextLimit)
+            return { ...context, reason: "RETAIL_SCOPE_LIMIT" };
           if (
             node.nodeValue?.trim() &&
             node.parentElement &&
@@ -503,17 +509,28 @@ export async function readResilientRetailItems(
           )
             return { ...context, reason: "RETAIL_TITLE_NOT_CURRENT" };
         }
+        const name = normalize((title as HTMLElement).innerText ?? "");
+        if (!name || name.length > 300)
+          return { ...context, reason: "RETAIL_TITLE_EMPTY" };
 
         const productLinks: string[] = [];
         for (const link of Array.from(row.querySelectorAll("a[href]"))) {
           const href = link.getAttribute("href") ?? "";
           if (link === title || !productPath.test(href)) continue;
-          if (
-            !link.querySelector("img") ||
-            normalize(link.textContent ?? "") ||
-            href.length > 1200
-          )
+          if (!link.querySelector("img") || href.length > 1200)
             return { ...context, reason: "RETAIL_FIELDS_UNOWNED" };
+          const linkText = evidenceWalker(link);
+          for (
+            let node = linkText.nextNode();
+            node;
+            node = linkText.nextNode()
+          ) {
+            if (
+              node.nodeType === Node.TEXT_NODE &&
+              /\S/.test(node.nodeValue ?? "")
+            )
+              return { ...context, reason: "RETAIL_FIELDS_UNOWNED" };
+          }
           productLinks.push(href);
         }
         const href = title.getAttribute("href") ?? "";
@@ -533,7 +550,7 @@ export async function readResilientRetailItems(
 
         // Money or a quantity declaration in the row outside its semantic role
         // cannot be borrowed or ignored to produce a reconciled record.
-        const textNodes = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+        const textNodes = evidenceWalker(row);
         for (
           let node = textNodes.nextNode();
           node;
@@ -541,19 +558,12 @@ export async function readResilientRetailItems(
         ) {
           const parent = node.parentElement;
           if (
+            node.nodeType !== Node.TEXT_NODE ||
             !parent ||
-            parent.closest(
-              roles +
-                "," +
-                titleSelector +
-                "," +
-                historical +
-                ",script,style,noscript",
-            )
+            parent.closest(roles + "," + titleSelector + "," + historical)
           )
             continue;
-          const value = normalize(node.nodeValue ?? "");
-          if (unassignedFact.test(value))
+          if (unassignedFact.test(node.nodeValue ?? ""))
             return { ...context, reason: "RETAIL_FIELDS_UNOWNED" };
         }
         const quantities = Array.from(row.querySelectorAll(quantitySelector));
@@ -664,7 +674,7 @@ export async function readResilientRetailItems(
       const first = parsed[0];
       if (evidence.roleConflict)
         return reject("RETAIL_PRICE_ROLE", field, evidence, parsed);
-      if (!evidence.values.length && !quantity)
+      if (!evidence.values.length && !quantity && !evidence.omitted)
         return reject("RETAIL_PRICE_EVIDENCE_MISSING", field, evidence, parsed);
       if (
         evidence.blocked ||

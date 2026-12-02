@@ -1103,6 +1103,11 @@ For layouts without a separate line total, the emitted total comes from the
 independently evidenced unit price and quantity. The basket total alone cannot
 establish either row fact.
 
+Retail traversal and text limits apply to merchandise scopes and evidence
+fields. The reader skips script, stylesheet and template payloads during text
+traversal and still checks for unowned merchandise declarations across the detail
+page. The separate detail identity and Grand Total checks still apply.
+
 Unproven merchandise scope or identity is fatal. Ambiguous owned quantities and
 prices on healthy, same-order conventional details with a verified Grand Total
 can be pending after complete discovery. Final navigation and page health are

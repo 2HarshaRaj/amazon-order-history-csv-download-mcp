@@ -32,6 +32,11 @@ const offscreen = '<div class="a-offscreen"><b>INR 9.25</b></div>';
 const visual = '<strong aria-hidden="true"><i>₹</i><b>9.25</b></strong>';
 const alternate = (body = visual + offscreen): string =>
   unit("<section><div>" + body + "</div></section>");
+const largeText = "synthetic".repeat(2000);
+const largeScript = "<script>/*" + largeText + "*/</script>";
+const largeStyle = "<style>/*" + largeText + "*/</style>";
+const inertPayload =
+  '<script type="application/json">"' + largeText + '"</script>';
 
 testBrowser("resilient retail reader in offline Chromium", () => {
   let browser: Browser;
@@ -108,6 +113,61 @@ testBrowser("resilient retail reader in offline Chromium", () => {
       ["B000000002", 1, 0, 0],
       ["B000000001", 1, 1.2, 1.2],
     ]);
+  });
+
+  test.each([
+    [
+      "unrelated script",
+      "<aside>" + largeScript + "</aside>" + container(row(title() + unit())),
+    ],
+    [
+      "unrelated stylesheet",
+      "<aside>" + largeStyle + "</aside>" + container(row(title() + unit())),
+    ],
+    [
+      "inert payload inside a field",
+      container(row(title() + unit("₹9.25" + inertPayload))),
+    ],
+    [
+      "many unrelated text nodes",
+      "<aside>" +
+        "note<!--separator-->".repeat(24001) +
+        "</aside>" +
+        container(title() + unit()),
+    ],
+  ])("verifies retail facts with %s", async (_name, html) => {
+    await expect(read(html)).resolves.toMatchObject([
+      {
+        asin: "B000000001",
+        quantity: 1,
+        unitPrice: { amount: 9.25, currency: "INR" },
+      },
+    ]);
+  });
+
+  test.each([
+    [
+      "quantity",
+      qty("1" + "0".repeat(16000)) + unit(),
+      "RETAIL_QUANTITY_FORMAT",
+    ],
+    ["visible price", unit("₹1" + "0".repeat(16000)), "RETAIL_PRICE_FORMAT"],
+    [
+      "accessible price",
+      unit("₹9.25", 'aria-label="INR ' + largeText + '"'),
+      "RETAIL_PRICE_FORMAT",
+    ],
+  ])("bounds oversized owned %s evidence", async (_name, fields, reason) => {
+    const trace = new FailureDiagnostics();
+    await expect(
+      read(container(title() + fields), trace),
+    ).rejects.toBeInstanceOf(RetailItemFactsError);
+    expect(
+      trace.pendingReport("RETAIL_ITEM_FACTS_UNVERIFIED").retail,
+    ).toMatchObject({
+      reason,
+      omitted: true,
+    });
   });
 
   test.each([
@@ -294,6 +354,36 @@ testBrowser("resilient retail reader in offline Chromium", () => {
       "rows bound",
       container(row(title() + unit()).repeat(101)),
       "RETAIL_ROW_LIMIT",
+    ],
+    [
+      "merchandise traversal bound",
+      container(row(title() + unit() + "<span></span>".repeat(24001))),
+      "RETAIL_SCOPE_LIMIT",
+    ],
+    [
+      "oversized product title",
+      container(
+        title().replace("Invented item B000000001", largeText) + unit(),
+      ),
+      "RETAIL_SCOPE_LIMIT",
+    ],
+    [
+      "unowned declaration alongside inert payloads",
+      largeScript +
+        container(row(title() + unit()) + inertPayload + qty("2", "hidden")),
+      "RETAIL_FIELDS_UNOWNED",
+    ],
+    [
+      "contradictory product alongside unrelated stylesheet",
+      largeStyle +
+        container(
+          row(
+            title() +
+              unit() +
+              '<a href="/dp/B000000002"><img alt="Invented illustration"></a>',
+          ),
+        ),
+      "RETAIL_PRODUCT_IDENTITY_CONFLICT",
     ],
     [
       "outside container",
