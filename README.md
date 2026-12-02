@@ -883,44 +883,32 @@ background service. To delete evidence sooner, stop the exporter, open the
 `failure-<timestamp>-<UUID>.json` / `.json.tmp` files. Leave the sibling
 `browser-data` profile intact.
 
-### Verified credit-card bill payment exclusions (Issue #40)
+### Verified credit-card bill payment exclusions (Issues #40 and #44)
 
-Strict and resilient Amazon.in discovery share the same list-card check. The
-single verified presentation has one current owned header, placement date and
-numeric order identity. Its unique owned **View order details** link has the
-same Amazon.in origin, the `/pay/transaction-details` path, exactly one
-`orderId` matching the header and the fixed type `useCase=hfc_credit_card`.
-That transaction type is the independent bill-specific evidence. The observed
-public catalogue identity also has to match between the owned title and image
-links. The ordinary retail comparison used a different catalogue and a retail
-details action without the fixed bill type.
+Strict and resilient Amazon.in discovery use the same list-card check. A bill
+candidate must have a current owned header with an independently verified
+numeric order ID and purchase date, one current owned **Credit Card Bill**
+product title, and one current owned **Pay Bill Again** action. The current
+header must own a single same-origin Amazon.in `/pay/transaction-details`
+action. Its one canonical `orderId` must match the card and its one canonical
+`useCase` must be `hfc_credit_card`. If present, `ingress` must identify
+`HFC_ORDER_HISTORY`. Competing details actions, identities or transaction
+types fail the check. Discovery reads link attributes and leaves both
+actions untouched.
 
-The owned card must account for every nonempty text node, image and control.
-The header has one placement date, one rupee total summary, the matching
-order ID, and the details action. The observed details query includes the
-fixed `HFC_ORDER_HISTORY` ingress. The body has the exact **Credit Card Bill**
-title, one paired catalogue image with its fixed accessibility label, one
-masked descriptor in the slot directly below the title, and one **Pay Bill
-Again** button link. The pay-again destination must have the observed Amazon
-Pay dashboard path shape. The producer inspects link attributes without
-opening either destination.
+Discovery checks the whole card for additional product titles, catalogue
+links, item markers and retail purchase actions, including hidden or nested
+evidence. An optional linked image must correspond to the same item as the
+title. A candidate with ambiguous or mixed merchandise fails closed with
+`LIST_CREDIT_CARD_BILL_UNVERIFIED`. The transaction type supplies the independent
+bill evidence, so a merchandise title lookalike alone stays on the ordinary
+merchandise path.
 
-The only supported hidden control is the observed no-op **More options**
-expander with an empty collapsed panel and its scoped stylesheet and script.
-The producer checks the length and SHA-256 of the complete inline script's DOM
-`textContent` encoded as UTF-8. Whitespace and comments are included exactly as
-returned by the DOM. Any change to that text fails closed.
-The whole card must still account for its scripts. Cards containing the
-additional inline script observed outside the payment stack remain
-unsupported until that script's provenance and role can be established.
-Visible and hidden text beyond the verified roles, additional imagery or
-controls anywhere in the card, and any nested unowned content fail closed
-with `LIST_CREDIT_CARD_BILL_UNVERIFIED` when bill proof is required. The
-masked descriptor is checked in memory for the observed format. Its issuer
-token and masked digits are neither returned nor logged. The transaction
-type, exact identity and catalogue binding remain necessary to establish
-exclusion. Other issuer, status and layout variants remain unverified. The
-existing retail route guard still rejects an unexpected details redirect.
+Scripts, stylesheets, descriptor text, and incidental presentation controls
+can vary. The classifier uses the resulting rendered card and its owned
+business facts. It leaves script bodies and payment descriptors out of the
+classification evidence and shares neither in diagnostics.
+The existing retail route guard still rejects an unexpected details redirect.
 
 Verified in-window bills contribute one exclusion and use zero merchandise slots.
 Excluded-only pages continue discovery, and bill dates do not set the strict
@@ -1028,8 +1016,9 @@ the [same protected directory](#failure-diagnostics). Look for
 the filter, one-based page, zero-based card position, a canonical order ID,
 and bounded counts, cursor and pager facts available at rejection. During
 card validation the observed count is progress through the current page.
-Bill script-count rejection can report the total and widget-owned counts
-and the byte length and parent role of a single unaccounted-for script.
+For a credit-card bill candidate the predicate identifies the failed business
+fact, such as the transaction identity or type, the owned action or title,
+or additional merchandise evidence.
 
 Reports use the shared restrictive permissions, atomic writes and
 retention rules. Keep report files and real order IDs local. When adding a

@@ -1,5 +1,4 @@
 import { CREDIT_CARD_BILL_ASIN } from "../../src/poc/credit-card-bill-payment";
-import { syntheticBillWidgetScript } from "./credit-card-bill-widget";
 
 // Independently authored widget markup. Its classes and empty collapsed state
 // represent the observed roles. Every identity, amount and asset path is invented.
@@ -64,8 +63,6 @@ export function creditCardBillCard(id: string, date: string): string {
     '<a class="a-expander-header a-declarative a-expander-extend-header" href="javascript:void(0)" ' +
     'data-action="a-expander-toggle" data-a-expander-toggle=\'{"allowLinkDefault":true,"expand_prompt":"More options","collapse_prompt":"See less"}\'>' +
     '<i class="a-icon a-icon-extender-expand"></i><span class="a-expander-prompt">More options</span>' +
-    "</a></div></div></div><script>" +
-    syntheticBillWidgetScript +
-    "</script></div></div></section>"
+    "</a></div></div></div><script>/* Invented presentation code */</script></div></div></section>"
   );
 }

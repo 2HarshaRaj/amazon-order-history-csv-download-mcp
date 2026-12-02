@@ -21,25 +21,6 @@ import {
   billFixturePixel,
   creditCardBillCard,
 } from "../helpers/credit-card-bill-card";
-import { syntheticBillWidgetFingerprint } from "../helpers/credit-card-bill-widget";
-
-jest.mock("../../src/poc/credit-card-bill-widget-fingerprint", () => {
-  const { syntheticBillWidgetFingerprint } = jest.requireActual<
-    typeof import("../helpers/credit-card-bill-widget")
-  >("../helpers/credit-card-bill-widget");
-  return {
-    CREDIT_CARD_BILL_WIDGET_FINGERPRINT: syntheticBillWidgetFingerprint,
-  };
-});
-
-test("the synthetic widget has its own fingerprint", () => {
-  const { CREDIT_CARD_BILL_WIDGET_FINGERPRINT } = jest.requireActual<
-    typeof import("../../src/poc/credit-card-bill-widget-fingerprint")
-  >("../../src/poc/credit-card-bill-widget-fingerprint");
-  expect(syntheticBillWidgetFingerprint.sha256).not.toBe(
-    CREDIT_CARD_BILL_WIDGET_FINGERPRINT.sha256,
-  );
-});
 
 const executablePath = [chromium.executablePath(), "/usr/bin/chromium"].find(
   existsSync,
@@ -188,7 +169,9 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
     const write = jest.fn(async () => {});
     const extract = jest.fn(extractResilientOrder);
     const close = jest.fn(closeResilientBrowser);
-    const reportDiscovery = jest.fn(async (_diagnostic: DiscoveryDiagnostic) => {});
+    const reportDiscovery = jest.fn(
+      async (_diagnostic: DiscoveryDiagnostic) => {},
+    );
     const result = runResilientExport(
       { ...options, ...settings },
       {
@@ -411,74 +394,184 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
     expect(run.write).not.toHaveBeenCalled();
   });
 
-  const invalidCases: Array<[string, string]> = [
+  const inCard = (html: string): string =>
+    bill.replace("</section>", () => html + "</section>");
+  const inHeader = (html: string): string =>
+    bill.replace(
+      "View order details</a>",
+      () => "View order details</a>" + html,
+    );
+  const inBody = (html: string): string => {
+    const open = '<div class="a-fixed-right-grid-inner">';
+    return bill.replace(open, () => open + html);
+  };
+
+  const minimalBill =
+    '<section class="order-card"><header data-component="orderHeader">' +
+    "<div>Order placed " +
+    date +
+    "</div><div>Order # " +
+    billId +
+    "</div>" +
+    '<a href="/pay/transaction-details?orderId=' +
+    billId +
+    '&amp;useCase=hfc_credit_card">Transaction details</a></header>' +
+    '<article><h4 data-component="itemTitle">Credit <strong>Card Bill</strong></h4>' +
+    '<button type="button">Pay Bill Again</button></article></section>';
+  const extraScript =
+    '<script type="text/javascript">/*' + "x".repeat(154388) + "*/</script>";
+  const withLargeScript = inBody(
+    '<div class="a-box-group a-spacing-base">' + extraScript + "</div>",
+  );
+  const positives = [
+    ["minimal owned facts and a native button", minimalBill],
     [
-      "labels and agreeing generic catalogue links",
-      bill
-        .replaceAll(CREDIT_CARD_BILL_ASIN, "B000000095")
-        .replace("hfc_credit_card", "hfc_generic"),
+      "extra outer script and modified widget presentation",
+      withLargeScript
+        .replace("display: none;", "display: block;")
+        .replace(
+          "Invented presentation code",
+          "Changed invented presentation code",
+        ),
     ],
     [
-      "catalogue alone and a generic Pay route",
-      bill.replace("hfc_credit_card", "hfc_generic"),
+      "extra controls, unlinked graphics and tracking metadata",
+      inCard(
+        "<button>Other action</button><span>Invented presentation caption</span>" +
+          '<img alt="Illustration"><a href="/help?type=about">Help</a>',
+      ).replace("ref=fake_ref", "ref=fake_ref&amp;customTracking=synthetic"),
     ],
     [
-      "bill type with a substituted catalogue",
+      "missing scripts and styles",
+      bill.replace(/<(script|style)>[^]*?<\/\1>/g, ""),
+    ],
+    [
+      "different paired catalogue links",
       bill.replaceAll(CREDIT_CARD_BILL_ASIN, "B000000095"),
     ],
+  ] as const;
+
+  test.each(positives)(
+    "strict excludes the bill with %s",
+    async (_name, html) => {
+      renderList = () => html + end;
+      const result = await strict();
+      expect(result.audit.creditCardBillPaymentsExcluded).toBe(1);
+      expect(result.orders).toEqual([]);
+      expect(requests.map((url) => url.pathname)).toEqual([
+        "/gp/css/order-history",
+        "/your-orders/orders",
+      ]);
+    },
+  );
+
+  test.each(positives)(
+    "resilient excludes the bill with %s",
+    async (_name, html) => {
+      renderList = () => html + end;
+      const attempt = resilient();
+      const result = await attempt.result;
+      expect(result.disposition).toBe("complete");
+      expect(result.counts).toMatchObject({
+        excluded: 1,
+        creditCardBillPayment: 1,
+        selected: 0,
+      });
+      expect(result.exclusions).toEqual([
+        {
+          orderId: billId,
+          orderDate: "2026-09-03",
+          reason: "CREDIT_CARD_BILL_PAYMENT",
+        },
+      ]);
+      expect(attempt.extract).not.toHaveBeenCalled();
+      expect(attempt.reportDiscovery).not.toHaveBeenCalled();
+      expect(requests.map((url) => url.pathname)).toEqual([
+        "/your-orders/orders",
+      ]);
+    },
+  );
+
+  const negatives: Array<[string, string, string]> = [
     [
-      "wrong detail order identity",
+      "generic transaction",
+      bill.replace("hfc_credit_card", "hfc_generic"),
+      "BILL_TRANSACTION_TYPE",
+    ],
+    [
+      "incorrect identity",
       bill.replace("orderId=" + billId, "orderId=" + otherId),
+      "BILL_TRANSACTION_IDENTITY",
     ],
     [
-      "duplicate ID aliases",
+      "duplicate ID alias",
       bill.replace("&amp;idempotencyId=fictional", "&amp;orderID=" + billId),
+      "BILL_TRANSACTION_IDENTITY",
     ],
     [
-      "duplicate type aliases",
-      bill.replace("&amp;idempotencyId=fictional", "&amp;UseCase=hfc_generic"),
+      "duplicate ID value",
+      bill.replace("&amp;idempotencyId=fictional", "&amp;orderId=" + billId),
+      "BILL_TRANSACTION_IDENTITY",
     ],
     [
-      "a conflicting snake-case type alias",
+      "conflicting order number alias",
+      bill.replace(
+        "&amp;idempotencyId=fictional",
+        "&amp;order_number=" + otherId,
+      ),
+      "BILL_TRANSACTION_IDENTITY",
+    ],
+    [
+      "duplicate type",
+      bill.replace(
+        "&amp;idempotencyId=fictional",
+        "&amp;useCase=hfc_credit_card",
+      ),
+      "BILL_TRANSACTION_TYPE",
+    ],
+    [
+      "conflicting type alias",
       bill.replace("&amp;idempotencyId=fictional", "&amp;use_case=hfc_generic"),
+      "BILL_TRANSACTION_TYPE",
     ],
     [
-      "competing type",
+      "competing payment type",
       bill.replace(
         "&amp;idempotencyId=fictional",
         "&amp;paymentType=hfc_generic",
       ),
+      "BILL_TRANSACTION_TYPE",
     ],
     [
-      "detail off origin",
+      "foreign details origin",
       bill.replace('href="/pay/', 'href="https://example.invalid/pay/'),
+      "BILL_TRANSACTION_ROUTE",
     ],
     [
       "wrong transaction path",
       bill.replace("/pay/transaction-details", "/your-orders/order-details"),
-    ],
-    ["missing pay button", bill.replace(/<a class="pay"[^>]*>[^<]*<\/a>/, "")],
-    ["hidden pay button", bill.replace('class="pay"', 'class="pay" hidden')],
-    [
-      "hidden pay text inside a visible control",
-      bill.replace(
-        "Pay Bill Again</a>",
-        "<span hidden>Pay Bill Again</span></a>",
-      ),
+      "BILL_TRANSACTION_ROUTE",
     ],
     [
-      "extra hidden duplicate pay button",
-      bill.replace(
-        "Pay Bill Again</a>",
-        "Pay Bill Again</a><button hidden>Pay Bill Again</button>",
-      ),
+      "contradictory ingress",
+      bill.replace("HFC_ORDER_HISTORY", "INVENTED_OTHER"),
+      "BILL_TRANSACTION_INGRESS",
     ],
     [
-      "additional visible control",
-      bill.replace(
-        "Pay Bill Again</a>",
-        "Pay Bill Again</a><button>Other action</button>",
+      "competing retail details",
+      inHeader(
+        '<a href="/your-orders/order-details?orderID=' +
+          billId +
+          '">Details</a>',
       ),
+      "BILL_DETAILS_OWNERSHIP",
+    ],
+    [
+      "hidden competing transaction",
+      inHeader(
+        '<a hidden href="/pay/transaction-details?useCase=hfc_generic">Details</a>',
+      ),
+      "BILL_DETAILS_OWNERSHIP",
     ],
     [
       "hidden details action",
@@ -486,100 +579,115 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
         'class="details"',
         'class="details" style="visibility:hidden"',
       ),
+      "BILL_DETAILS_OWNERSHIP",
     ],
     [
-      "missing title",
-      bill.replace("Credit Card Bill</a>", "Invented unknown item</a>"),
+      "missing pay action",
+      bill.replace(/<a class="pay"[^>]*>[^<]*<\/a>/, ""),
+      "BILL_PAY_ACTION",
     ],
     [
-      "duplicated stale title",
+      "hidden pay action",
+      bill.replace('class="pay"', 'class="pay" hidden'),
+      "BILL_PAY_ACTION",
+    ],
+    [
+      "transparent pay label",
+      bill.replace(
+        "Pay Bill Again</a>",
+        'Pay <span style="opacity:0">Bill</span> Again</a>',
+      ),
+      "BILL_PAY_ACTION",
+    ],
+    [
+      "duplicate pay action",
+      bill.replace(
+        "Pay Bill Again</a>",
+        "Pay Bill Again</a><button hidden>Pay Bill Again</button>",
+      ),
+      "BILL_PAY_ACTION",
+    ],
+    [
+      "foreign pay action",
+      bill.replace('href="/apay/', 'href="https://example.invalid/apay/'),
+      "BILL_PAY_ACTION",
+    ],
+    [
+      "mismatched product title",
+      bill.replace("Credit Card Bill</a>", "Credit Card Billing</a>"),
+      "BILL_PRODUCT_TITLE",
+    ],
+    [
+      "transparent title fragment",
       bill.replace(
         "Credit Card Bill</a>",
-        "Credit Card Bill</a><span hidden>Credit Card Bill</span>",
+        'Credit Card <span style="opacity:0">Bill</span></a>',
       ),
+      "BILL_PRODUCT_TITLE",
     ],
     [
-      "hidden image",
-      bill.replace(
-        'class="bill-image"',
-        'class="bill-image" aria-hidden="true"',
-      ),
-    ],
-    [
-      "catalogue disagreement",
-      bill.replace(CREDIT_CARD_BILL_ASIN, "B000000095"),
-    ],
-    [
-      "mixed purchased item structure",
-      bill.replace(
-        "Pay Bill Again</a>",
-        'Pay Bill Again</a><span hidden data-component="purchasedItems"></span>',
-      ),
-    ],
-    [
-      "mixed retail action",
-      bill.replace(
-        "Pay Bill Again</a>",
-        'Pay Bill Again</a><a hidden href="/gp/buyagain">Buy it again</a>',
-      ),
-    ],
-    [
-      "mixed invoice outside the body",
-      bill.replace(
-        "View order details</a>",
-        'View order details</a><a href="/invoice">Invoice</a>',
-      ),
-    ],
-    [
-      "unsupported payment status",
-      bill.replace(
-        "Pay Bill Again</a>",
-        "Pay Bill Again</a><span>Payment pending</span>",
-      ),
-    ],
-    [
-      "unverified script on the pay control",
-      bill.replace('class="pay"', 'class="pay" onclick="return false"'),
-    ],
-    [
-      "wrong body owner",
+      "unowned nested bill title and pay action",
       bill.replace(
         'class="a-fixed-right-grid-inner"',
         'class="a-fixed-right-grid-inner order-card"',
       ),
+      "BILL_PAY_ACTION",
     ],
     [
-      "foreign action destination",
-      bill.replace(
-        "/apay/dashboardpage/",
-        "https://example.invalid/apay/dashboardpage/",
+      "additional hidden product title",
+      inBody(
+        '<div hidden class="yohtmlc-product-title">Invented notebook</div>',
       ),
+      "BILL_ADDITIONAL_MERCHANDISE",
     ],
     [
-      "duplicate header identity evidence",
-      bill.replace(
-        '<div class="order-header">',
-        '<div class="order-header"><span hidden>Order # ' + billId + "</span>",
-      ),
+      "same title repeated in a separate item",
+      inBody('<div data-component="itemTitle">Credit Card Bill</div>'),
+      "BILL_ADDITIONAL_MERCHANDISE",
     ],
     [
-      "duplicate header date evidence",
-      bill.replace(
-        '<div class="order-header">',
-        '<div class="order-header"><span hidden>Order placed ' +
-          date +
-          "</span>",
+      "unowned nested merchandise",
+      inCard(
+        '<div class="order-card"><a href="/gp/aw/d/B000000099">Invented lamp</a></div>',
       ),
+      "BILL_ADDITIONAL_MERCHANDISE",
     ],
     [
-      "hidden header",
-      bill.replace(
-        'class="order-header"',
-        'class="order-header" aria-hidden="true"',
+      "encoded product path",
+      inBody('<a hidden href="/%64p%2fB000000095">Invented notebook</a>'),
+      "BILL_ADDITIONAL_MERCHANDISE",
+    ],
+    [
+      "unlinked merchandise marker",
+      inBody('<div hidden data-asin="B000000095">Invented notebook</div>'),
+      "BILL_ADDITIONAL_MERCHANDISE",
+    ],
+    [
+      "additional merchandise container",
+      inBody('<div hidden data-component="purchasedItems"></div>'),
+      "BILL_ADDITIONAL_MERCHANDISE",
+    ],
+    [
+      "different product image",
+      bill.replace(CREDIT_CARD_BILL_ASIN, "B000000095"),
+      "BILL_ADDITIONAL_MERCHANDISE",
+    ],
+    [
+      "unrelated buy-again link",
+      inBody('<a hidden href="/gp/buyagain">Buy it again</a>'),
+      "BILL_ADDITIONAL_MERCHANDISE",
+    ],
+    [
+      "merchandise added to the rendered card by a script",
+      inCard(
+        '<script>document.querySelector(".order-card").insertAdjacentHTML("beforeend",' +
+          '"<div data-asin=B000000095>Invented notebook</div>")</script>',
       ),
+      "BILL_ADDITIONAL_MERCHANDISE",
     ],
   ];
-  test.each(invalidCases)("strict fails closed on %s", async (_name, html) => {
+
+  test.each(negatives)("strict rejects %s", async (_name, html) => {
     renderList = () => html + end;
     await expect(strict()).rejects.toMatchObject({
       reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED",
@@ -590,202 +698,50 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
     ]);
   });
 
-  const bodyStart = '<div class="a-fixed-right-grid-inner">';
-  const inBody = (html: string): string =>
-    bill.replace(bodyStart, bodyStart + html);
-  const outsideBody = (html: string): string =>
-    bill.replace("</section>", html + "</section>");
-  const extraImage =
-    '<img alt="Invented merchandise" src="' + billFixtureImage + '">';
-  const mixedContent: Array<[string, string]> = [
-    ["visible unlinked image", inBody(extraImage)],
-    ["hidden unlinked image", inBody("<span hidden>" + extraImage + "</span>")],
-    [
-      "visible merchandise description",
-      inBody("<span>Invented cotton notebook cover</span>"),
-    ],
-    [
-      "hidden merchandise description",
-      inBody("<span hidden>Invented cotton notebook cover</span>"),
-    ],
-    ["quantity text", inBody("<span>Qty: 3</span>")],
-    ["unit price text", inBody("<span hidden>Unit price: INR 21.00</span>")],
-    ["item total text", inBody("<span>Item total: INR 63.00</span>")],
-    [
-      "extra header control",
-      bill.replace(
-        "View order details</a>",
-        "View order details</a><button>Invented support action</button>",
-      ),
-    ],
-    [
-      "extra outside-body control",
-      outsideBody("<button hidden>Invented optional action</button>"),
-    ],
-    [
-      "unowned nested merchandise",
-      outsideBody(
-        '<div class="order-card"><span>Invented camping lamp</span>' +
-          extraImage +
-          "</div>",
-      ),
-    ],
-    [
-      "merchandise inside inert decoration",
-      bill.replace(
-        "More options</span>",
-        "Invented notebook; Qty: 2; INR 9.00</span>",
-      ),
-    ],
-  ];
-
-  test.each(mixedContent)(
-    "rejects the reproduced mixed content before exclusion in strict mode (%s)",
-    async (_name, html) => {
+  test.each(negatives)(
+    "resilient reports %s and publishes nothing",
+    async (_name, html, predicate) => {
       renderList = () => html + end;
-      await expect(strict()).rejects.toMatchObject({
-        reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED",
-      });
-    },
-  );
-
-  test.each(mixedContent)(
-    "publishes nothing for the reproduced mixed content (%s)",
-    async (_name, html) => {
-      renderList = () => html + merchandise() + end;
-      const run = resilient();
-      await expect(run.result).rejects.toMatchObject({
+      const attempt = resilient();
+      await expect(attempt.result).rejects.toMatchObject({
         reason: "DISCOVERY_UNPROVEN",
       });
-      expect(run.extract).not.toHaveBeenCalled();
-      expect(run.write).not.toHaveBeenCalled();
+      expect(attempt.reportDiscovery).toHaveBeenCalledWith(
+        expect.objectContaining({
+          stage: "discovery",
+          phase: "card",
+          page: 1,
+          orderId: billId,
+          predicate,
+        }),
+      );
+      expect(attempt.extract).not.toHaveBeenCalled();
+      expect(attempt.write).not.toHaveBeenCalled();
     },
-  );
-
-  const declaration = bill.replace(
-    "(function (placeholder) {",
-    "(function (placeholder) {\n  var unexpectedMerchandiseEvidence = null;",
   );
 
   test.each([
-    ["extra executable declaration", declaration],
     [
-      "same-length program change",
-      bill.replaceAll("sampleItems", "forgedItems"),
+      "hidden conflicting order identity",
+      inCard("<span hidden>Order # " + otherId + "</span>"),
     ],
     [
-      "same-length comment change",
-      bill.replace("Fixture-only", "Fixture-test"),
+      "contradictory order data attribute",
+      bill.replace(
+        '<section class="order-card">',
+        '<section class="order-card" data-order-id="' + otherId + '">',
+      ),
     ],
     [
-      "removed comment",
-      bill.replace("  // Fixture-only collapsed widget.\n", ""),
+      "duplicate placement evidence",
+      inHeader("<span hidden>Order placed " + date + "</span>"),
     ],
-    [
-      "same-length whitespace change",
-      bill.replace("  var sampleItems", "\t var sampleItems"),
-    ],
-    [
-      "unsupported script type",
-      bill.replace("<script>", '<script type="module">'),
-    ],
-    ["extra script", bill.replace("</script>", "</script><script></script>")],
-    [
-      "changed stylesheet selector",
-      bill.replace("li:nth-child(n+4)", "li:nth-child(n+5)"),
-    ],
-    ["extra stylesheet", bill.replace("</style>", "</style><style></style>")],
-  ])(
-    "requires the exact owned widget script and verified stylesheet (%s)",
-    async (_name, html) => {
-      expect(html).not.toBe(bill);
-      renderList = () => html + end;
-      await expect(strict()).rejects.toMatchObject({
-        reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED",
-      });
-    },
-  );
-
-  test("an extra executable declaration cannot publish a resilient result", async () => {
-    renderList = () => declaration + merchandise() + end;
-    const run = resilient();
-    await expect(run.result).rejects.toMatchObject({
-      reason: "DISCOVERY_UNPROVEN",
+  ])("keeps shared strict card proof for %s", async (_name, html) => {
+    renderList = () => html + end;
+    await expect(strict()).rejects.toMatchObject({
+      reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED",
     });
-    expect(run.extract).not.toHaveBeenCalled();
-    expect(run.write).not.toHaveBeenCalled();
   });
-
-  const additionalScripts: [string, string, number][] = [
-    ["inside the stack", bill.replace("</script>", "</script><script></script>"), 2],
-    ["outside the stack under the card shell", bill.replace(
-      '<div class="a-fixed-right-grid-inner">',
-      '<div class="a-box-group a-spacing-base"><script type="text/javascript">/*' +
-        "x".repeat(154388) + '*/</script></div><div class="a-fixed-right-grid-inner">',
-    ), 1],
-  ];
-  test.each(additionalScripts)("strict rejects the unaccounted-for script %s", async (_name, html) => {
-    renderList = () => html + end;
-    await expect(strict()).rejects.toMatchObject({ reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED" });
-  });
-  test.each(additionalScripts)("resilient retains the rejection of the unaccounted-for script %s", async (_name, html, ownedScriptCount) => {
-    renderList = () => html + end;
-    const attempt = resilient();
-    await expect(attempt.result).rejects.toMatchObject({ reason: "DISCOVERY_UNPROVEN" });
-    expect(attempt.reportDiscovery).toHaveBeenCalledWith(expect.objectContaining({
-      stage: "discovery", phase: "card", page: 1, filter: "year-2026",
-      orderId: billId, predicate: "BILL_WIDGET_SCRIPT_COUNT", matchCount: 2, ownedScriptCount,
-      ...(ownedScriptCount === 1 ? { unownedScriptBytes: 154392, unownedScriptInCardShell: true } : {}),
-    }));
-    expect(attempt.extract).not.toHaveBeenCalled();
-    expect(attempt.write).not.toHaveBeenCalled();
-  });
-
-  test.each([
-    [
-      "non-bill description",
-      bill.replace("Demo **** 0000 - Credit Card", "Invented notebook"),
-    ],
-    [
-      "syntactically valid descriptor in a non-verified slot",
-      inBody("<div>Demo **** 0000 - Credit Card</div>"),
-    ],
-    [
-      "extra accessible image text",
-      bill.replace("hfc-product-image", "Invented notebook"),
-    ],
-    [
-      "extra text in the collapsed panel",
-      bill.replace(
-        'aria-expanded="false" style="display:none"></div>',
-        'aria-expanded="false" style="display:none">Invented notebook</div>',
-      ),
-    ],
-    [
-      "unverified transaction ingress",
-      bill.replace("HFC_ORDER_HISTORY", "SYNTHETIC_OTHER"),
-    ],
-    [
-      "mixed picture metadata",
-      bill.replace("display: none;", "display: none; background: red;"),
-    ],
-    [
-      "unexplained non-rendered script text",
-      bill.replace(
-        "(function (placeholder) {",
-        "(function (placeholder) { /* Invented merchandise */",
-      ),
-    ],
-  ])(
-    "rejects unsupported evidence in the verified presentation (%s)",
-    async (_name, html) => {
-      renderList = () => html + end;
-      await expect(strict()).rejects.toMatchObject({
-        reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED",
-      });
-    },
-  );
-
   test("fatal bill discovery cannot publish a resilient result", async () => {
     renderList = () =>
       bill.replace("hfc_credit_card", "hfc_generic") + merchandise() + end;

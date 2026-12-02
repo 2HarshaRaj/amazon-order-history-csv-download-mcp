@@ -119,9 +119,11 @@ The scheduled JSON path is developed from `poc/harden-amazon-orders`. Keep its
 merchandise detail identity/total checks fail-closed. An unexpected details URL,
 redirect or extraction error is never proof that an order is non-merchandise.
 List-stage exclusions require independent current owning-card identity/date and
-the complete verified service-specific structure; missing or contradictory
-candidate evidence must fail. Keep exclusions outside merchandise limits and
-JSON, and account for unique exclusions and dates across pagination. Internal
+the verified facts for that service. Missing or contradictory candidate
+evidence must fail. Credit-card bill exclusions use owned product and action
+facts, a matching transaction route and absence of additional merchandise.
+Keep exclusions outside merchandise limits and JSON, and account for unique
+exclusions and dates across pagination. Internal
 flight route tokens are memory-only consistency checks, never diagnostic facts.
 
 Use invented offline fixtures, not saved account HTML, for regression tests.
