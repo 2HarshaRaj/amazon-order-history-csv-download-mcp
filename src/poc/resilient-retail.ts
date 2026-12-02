@@ -62,20 +62,56 @@ export async function verifyResilientRetailItems(
   items: Item[],
 ): Promise<void> {
   const proof = await page.evaluate((limit): RetailProof => {
-    const current = (el: Element): boolean => {
+    const current = (
+      el: Element,
+      representation?: "offscreen" | "visual",
+    ): boolean => {
       for (let node: Element | null = el; node; node = node.parentElement) {
         const style = getComputedStyle(node);
         if (
           node.hasAttribute("hidden") ||
-          node.getAttribute("aria-hidden") === "true" ||
+          (node.getAttribute("aria-hidden") === "true" &&
+            !(node === el && representation === "visual")) ||
           style.display === "none" ||
           ["hidden", "collapse"].includes(style.visibility) ||
-          style.opacity === "0" ||
+          (style.opacity === "0" &&
+            !(node === el && representation === "offscreen")) ||
           style.textDecorationLine.includes("line-through") ||
-          node.matches("s,del,strike")
+          node.matches("s,del,strike") ||
+          (representation !== undefined &&
+            (node.matches("[inert],template,noscript") ||
+              style.contentVisibility === "hidden")) ||
+          (representation === "visual" &&
+            (style.clip !== "auto" || style.clipPath !== "none" ||
+              style.maskImage !== "none" || style.filter !== "none"))
         )
           return false;
       }
+      if (representation === "visual") {
+        // Check the text box as well as ancestor styles. aria-hidden on the
+        // visual leaf does not make its price invisible.
+        if (getComputedStyle(el).color === "rgba(0, 0, 0, 0)") return false;
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const rect = range.getBoundingClientRect();
+        let { top, right, bottom, left } = rect;
+        for (let node: Element | null = el; node; node = node.parentElement) {
+          if (node === document.body || node === document.documentElement) break;
+          const style = getComputedStyle(node);
+          const box = node.getBoundingClientRect();
+          if (style.overflowX === "hidden" || style.overflowX === "clip") {
+            left = Math.max(left, box.left);
+            right = Math.min(right, box.right);
+          }
+          if (style.overflowY === "hidden" || style.overflowY === "clip") {
+            top = Math.max(top, box.top);
+            bottom = Math.min(bottom, box.bottom);
+          }
+        }
+        return right > left && bottom > top;
+      }
+      if (representation === "offscreen" && getComputedStyle(el).opacity !== "0")
+        return false;
       return el.getClientRects().length > 0;
     };
     const text = (el: Element): string =>
@@ -150,9 +186,41 @@ export async function verifyResilientRetailItems(
       if (price.querySelector("s,del,strike"))
         return { reason: "RETAIL_PRICE_STRUCK_DESCENDANT" };
       const format = /^(?:₹|INR\s*)\s*[\d,]+(?:\.\d{1,2})?$/;
-      const values = [price, ...Array.from(price.querySelectorAll("span"))]
-        .filter((node) => current(node) && format.test(text(node)))
-        .map(text);
+      let values: string[];
+      const paired = price.querySelector(
+        '.a-price .a-offscreen,.a-price [aria-hidden="true"]',
+      ) || price.querySelector(".a-price.a-text-price > :nth-child(2)");
+      if (paired) {
+        // Account for every child and text node in both owning elements. A
+        // malformed pair must not fall through to the single-price reader.
+        const wrapper = price.firstElementChild;
+        const [offscreen, visual] = Array.from(wrapper?.children ?? []);
+        const hasOwnText = (el: Element): boolean =>
+          Array.from(el.childNodes).some(
+            (node) => node.nodeType === Node.TEXT_NODE && !!node.textContent?.trim(),
+          );
+        const isPriceLeaf = (el: Element): boolean =>
+          el.childNodes.length === 1 &&
+          el.firstChild?.nodeType === Node.TEXT_NODE &&
+          format.test(text(el));
+        if (
+          price.childElementCount !== 1 || hasOwnText(price) ||
+          !wrapper?.matches("span.a-price.a-text-price") ||
+          wrapper.childElementCount !== 2 || hasOwnText(wrapper) ||
+          !offscreen.matches("span.a-offscreen") ||
+          !visual.matches('span[aria-hidden="true"]:not(.a-offscreen)') ||
+          !isPriceLeaf(offscreen) || !isPriceLeaf(visual)
+        ) return { reason: "RETAIL_PRICE_PAIR_STRUCTURE" };
+        if (
+          !current(offscreen, "offscreen") ||
+          !current(visual, "visual")
+        ) return { reason: "RETAIL_PRICE_PAIR_NOT_CURRENT" };
+        values = [text(offscreen), text(visual)];
+      } else {
+        values = [price, ...Array.from(price.querySelectorAll("span"))]
+          .filter((node) => current(node) && format.test(text(node)))
+          .map(text);
+      }
       const quantities = Array.from(
         row.querySelectorAll('[data-component="quantity"], .od-item-view-qty'),
       );
@@ -234,6 +302,7 @@ export async function verifyResilientRetailItems(
     if (row.quantity !== item.quantity)
       return reject("RETAIL_QUANTITY_MISMATCH", rowIndex);
     if (
+      item.unitPrice.currency !== "INR" ||
       row.values.some(
         (value) =>
           parseHeaderTotalText("Total " + value)?.amount !==

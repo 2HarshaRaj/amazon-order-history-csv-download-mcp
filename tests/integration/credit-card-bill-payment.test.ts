@@ -7,6 +7,7 @@ import {
   type ResilientCliOptions,
 } from "../../src/poc/export-json";
 import { FailureDiagnostics } from "../../src/poc/failure-diagnostics";
+import type { DiscoveryDiagnostic } from "../../src/poc/resilient-discovery-diagnostics";
 import {
   closeBrowser,
   closeResilientBrowser,
@@ -187,6 +188,7 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
     const write = jest.fn(async () => {});
     const extract = jest.fn(extractResilientOrder);
     const close = jest.fn(closeResilientBrowser);
+    const reportDiscovery = jest.fn(async (_diagnostic: DiscoveryDiagnostic) => {});
     const result = runResilientExport(
       { ...options, ...settings },
       {
@@ -194,9 +196,10 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
         extract,
         close,
         write,
+        reportDiscovery,
       },
     );
-    return { result, extract, close, write };
+    return { result, extract, close, write, reportDiscovery };
   };
 
   test("strict continues past an exclusion-only page and deduplicates proven same-date bills", async () => {
@@ -711,6 +714,31 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
     });
     expect(run.extract).not.toHaveBeenCalled();
     expect(run.write).not.toHaveBeenCalled();
+  });
+
+  const additionalScripts: [string, string, number][] = [
+    ["inside the stack", bill.replace("</script>", "</script><script></script>"), 2],
+    ["outside the stack under the card shell", bill.replace(
+      '<div class="a-fixed-right-grid-inner">',
+      '<div class="a-box-group a-spacing-base"><script type="text/javascript">/*' +
+        "x".repeat(154388) + '*/</script></div><div class="a-fixed-right-grid-inner">',
+    ), 1],
+  ];
+  test.each(additionalScripts)("strict rejects the unaccounted-for script %s", async (_name, html) => {
+    renderList = () => html + end;
+    await expect(strict()).rejects.toMatchObject({ reason: "LIST_CREDIT_CARD_BILL_UNVERIFIED" });
+  });
+  test.each(additionalScripts)("resilient retains the rejection of the unaccounted-for script %s", async (_name, html, ownedScriptCount) => {
+    renderList = () => html + end;
+    const attempt = resilient();
+    await expect(attempt.result).rejects.toMatchObject({ reason: "DISCOVERY_UNPROVEN" });
+    expect(attempt.reportDiscovery).toHaveBeenCalledWith(expect.objectContaining({
+      stage: "discovery", phase: "card", page: 1, filter: "year-2026",
+      orderId: billId, predicate: "BILL_WIDGET_SCRIPT_COUNT", matchCount: 2, ownedScriptCount,
+      ...(ownedScriptCount === 1 ? { unownedScriptBytes: 154392, unownedScriptInCardShell: true } : {}),
+    }));
+    expect(attempt.extract).not.toHaveBeenCalled();
+    expect(attempt.write).not.toHaveBeenCalled();
   });
 
   test.each([

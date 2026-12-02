@@ -17,7 +17,7 @@ const item = {
   name: row.name,
   asin: "B000000001",
   quantity: 1,
-  unitPrice: { amount: 9.25 },
+  unitPrice: { amount: 9.25, currency: "INR" },
 } as Item;
 
 function proofPage(proof: unknown): Page {

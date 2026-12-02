@@ -10,6 +10,7 @@ import {
   FailureReport,
   safeFailureMessage,
   writeFailureReport,
+  writeDiscoveryDiagnostic,
   writeResilientRetailDiagnostic,
 } from "./failure-diagnostics";
 
@@ -27,6 +28,7 @@ import { validateNowUrl } from "./amazon-now";
 import { NOW_LINE_TOTAL_ONLY } from "./now-line-total";
 import { BATCH_ID, isBoundOutput, RESILIENT_KIND, RESILIENT_VERSION, resultCounts, type ResilientOutcome, type ResilientResult, validateResilientResult, validateVerifiedOrder, writeResilientResult } from "./resilient-contract";
 import { currentAmazonDate, ResilientExportError, UnresolvedOrderError } from "./resilient-proof";
+import { getDiscoveryDiagnostic, type DiscoveryDiagnostic } from "./resilient-discovery-diagnostics";
 import {
   getResilientRetailDiagnostic,
   type ResilientRetailDiagnostic,
@@ -580,6 +582,7 @@ interface ResilientDependencies {
   close: typeof closeBrowser;
   write: typeof writeResilientResult;
   report?: (diagnostic: ResilientRetailDiagnostic) => Promise<void>;
+  reportDiscovery?: (diagnostic: DiscoveryDiagnostic) => Promise<void>;
 }
 
 /** No consumable file exists until discovery, every terminal outcome, contract
@@ -653,6 +656,14 @@ export async function runResilientExport(
     }
     if (authentication) throw new ResilientExportError("AUTHENTICATION_REQUIRED");
     if (phase === "output") throw new ResilientExportError("OUTPUT_FAILED");
+    const discoveryDiagnostic = phase === "discovery" ? getDiscoveryDiagnostic(error) : undefined;
+    if (discoveryDiagnostic) {
+      try {
+        await (dependencies.reportDiscovery ?? writeDiscoveryDiagnostic)(discoveryDiagnostic);
+      } catch {
+        /* Reporting must never replace the original fatal failure. */
+      }
+    }
     if (error instanceof ResilientExportError) {
       const diagnostic =
         phase === "order" ? getResilientRetailDiagnostic(error) : undefined;

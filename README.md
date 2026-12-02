@@ -910,6 +910,9 @@ expander with an empty collapsed panel and its scoped stylesheet and script.
 The producer checks the length and SHA-256 of the complete inline script's DOM
 `textContent` encoded as UTF-8. Whitespace and comments are included exactly as
 returned by the DOM. Any change to that text fails closed.
+The whole card must still account for its scripts. Cards containing the
+additional inline script observed outside the payment stack remain
+unsupported until that script's provenance and role can be established.
 Visible and hidden text beyond the verified roles, additional imagery or
 controls anywhere in the card, and any nested unowned content fail closed
 with `LIST_CREDIT_CARD_BILL_UNVERIFIED` when bill proof is required. The
@@ -990,7 +993,13 @@ permissions, atomic write and retention policy.
 - `retail-dom` identifies a rejected purchased-item container, row scope,
   field ownership or bound, or a row's title, current INR price or quantity
   evidence. `RETAIL_PRICE_EVIDENCE_MISSING` means no candidate satisfied
-  both the existing visibility and INR format checks.
+  both the existing visibility and INR format checks. The supported
+  accessibility layout has one owned price wrapper with two leaf values.
+  The `a-offscreen` representation has computed opacity zero and the
+  visually rendered sibling is marked `aria-hidden="true"`. Both must
+  independently parse to the reader's INR amount. Unexpected structure or
+  visibility fails with `RETAIL_PRICE_PAIR_STRUCTURE` or
+  `RETAIL_PRICE_PAIR_NOT_CURRENT`.
 - `retail-comparison` identifies missing proof, empty extracted items, a
   count mismatch, an invalid row, or the first failed URL/path, ASIN, name,
   quantity or price comparison. `RETAIL_PRICE_MISMATCH` means at least one
@@ -1010,6 +1019,24 @@ out of repositories and synced folders.
 The fatal status remains `AMAZON_RESILIENT_FATAL SYSTEMIC_FAILURE` with
 exit `1` and no new export. The retail report does not change financial
 validation, reconciliation or the consumer envelope.
+
+#### Owner-local discovery failure diagnostics
+
+A resilient discovery rejection can also leave a `failure-*.json` report in
+the [same protected directory](#failure-diagnostics). Look for
+`stage: "discovery"` and the first failed `predicate`. The report can include
+the filter, one-based page, zero-based card position, a canonical order ID,
+and bounded counts, cursor and pager facts available at rejection. During
+card validation the observed count is progress through the current page.
+Bill script-count rejection can report the total and widget-owned counts
+and the byte length and parent role of a single unaccounted-for script.
+
+Reports use the shared restrictive permissions, atomic writes and
+retention rules. Keep report files and real order IDs local. When adding a
+regression, copy only the structural relationships into invented fixtures.
+The reports contain no source script, raw HTML, URLs, payment details or
+exception text. Failure to write a report does not change the fatal exit,
+CLI status or decision to withhold the result.
 
 #### Discovery and historical retry
 

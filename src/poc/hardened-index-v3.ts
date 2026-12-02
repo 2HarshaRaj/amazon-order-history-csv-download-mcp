@@ -17,7 +17,8 @@ import { DiagnosticError, FailureDiagnostics } from "./failure-diagnostics";
 import { extractDetailOrderTotal, extractHeaderOrderTotal } from "./order-total";
 import { discoverNowLink, extractNowOrder } from "./amazon-now";
 import { rejectConflictingDetailIdentity, verifyResilientRetailItems } from "./resilient-retail";
-import { advanceList, type Cursor, isHfcUrl, listCursor, readCardEvidence, readPageEvidence } from "./resilient-discovery";
+import { advanceList, type Cursor, inspectListCursor, isHfcUrl, listCursor, readCardEvidence, readPageEvidence } from "./resilient-discovery";
+import { attachDiscoveryDiagnostic, discoveryFailure, enrichDiscoveryDiagnostic, type DiscoveryDiagnostic, type DiscoveryRejection } from "./resilient-discovery-diagnostics";
 import { amazonUrl, type CoveredExclusion, currentAmazonDate, type DiscoveryCoverage, discoveryFilterForWindow, hasOrderIdentity, isChallengeUrl, MAX_RESILIENT_ORDERS, MAX_RESILIENT_PAGES, ResilientExportError, UnresolvedOrderError, withNavigationProof } from "./resilient-proof";
 import { recordWalletCardDiagnostic } from "./wallet-card-diagnostics";
 import { classifyWalletFundingCard } from "./wallet-card-classification";
@@ -386,7 +387,13 @@ interface OrderPageSelection {
   maxOrders: number;
   previousOrders?: MinimalOrder[];
   cardKinds?: Map<string, ListedCardKind>;
-  proof?: { year?: number; seen: Set<string>; exclusions: CoveredExclusion[] };
+  proof?: {
+    year?: number;
+    seen: Set<string>;
+    exclusions: CoveredExclusion[];
+    cardIndex?: number;
+    orderId?: string;
+  };
 }
 
 function assertMatchingListedFacts(
@@ -429,24 +436,29 @@ async function readCurrentOrderPage(
   const previousCount = selectedIndexes.size;
   const cardKinds = selection?.cardKinds ?? new Map<string, ListedCardKind>();
   const dates: number[] = [];
+  const proof = selection?.proof;
   function unresolved(
-    reason:
-      | "LIST_FACTS_MISSING"
-      | "LIST_ORDER_UNRESOLVED" = "LIST_ORDER_UNRESOLVED",
+    predicate: DiscoveryRejection["predicate"],
+    reason: "LIST_FACTS_MISSING" | "LIST_ORDER_UNRESOLVED" = "LIST_ORDER_UNRESOLVED",
   ): never {
     diagnostics?.listAudit("LIST_ORDER_UNRESOLVED", 1);
-    throw new DiagnosticError(
+    const error = new DiagnosticError(
       "list",
       reason,
       "A visible order card could not be independently accounted for.",
     );
+    throw proof ? attachDiscoveryDiagnostic(error, { phase: "card", predicate, listReason: reason }) : error;
   }
 
   for (let i = 0; i < count; i++) {
+    if (proof) {
+      proof.cardIndex = Math.min(i, 100000);
+      proof.orderId = undefined;
+    }
     const card = cards.nth(i);
     if (!(await card.isVisible())) {
       if (selection?.proof && await card.evaluate((el, selector) =>
-        !el.parentElement?.closest(selector), ORDER_CARD_SELECTOR)) unresolved();
+        !el.parentElement?.closest(selector), ORDER_CARD_SELECTOR)) unresolved("CARD_HIDDEN");
       if (!selection?.proof) {
         // A hidden bill marker still requires proof. No hidden identity can satisfy it.
         await verifyCreditCardBillPaymentCard(card, undefined, ORDER_CARD_SELECTOR)
@@ -477,10 +489,10 @@ async function readCurrentOrderPage(
           text,
         )
       )
-        unresolved();
+        unresolved("CARD_NESTED_RECORD");
       continue;
     }
-    if (!text) unresolved("LIST_FACTS_MISSING");
+    if (!text) unresolved("CARD_TEXT_MISSING", "LIST_FACTS_MISSING");
 
     let identityText = text;
     const headers = card.locator(
@@ -501,19 +513,23 @@ async function readCurrentOrderPage(
       identityText = visibleHeaders[0];
     const orderId = parseOrderIdFromText(identityText);
     const orderDateKey = parseOrderDateFromText(text);
-    if (!orderId || orderDateKey === null) unresolved("LIST_FACTS_MISSING");
+    if (proof) proof.orderId = orderId ?? undefined;
+    if (!orderId) unresolved("CARD_ID_MISSING", "LIST_FACTS_MISSING");
+    if (orderDateKey === null) unresolved("CARD_DATE_MISSING", "LIST_FACTS_MISSING");
     try {
-      if (parseInputDate(keyToIso(orderDateKey)) !== orderDateKey) unresolved();
+      if (parseInputDate(keyToIso(orderDateKey)) !== orderDateKey) unresolved("CARD_DATE_INVALID");
     } catch {
-      unresolved();
+      unresolved("CARD_DATE_INVALID");
     }
-    const proof = selection?.proof;
     const cardEvidence = proof && await readCardEvidence(card, orderId, ORDER_CARD_SELECTOR);
     if (proof && cardEvidence) {
-      if (proof.seen.has(orderId.toLowerCase()) ||
-          (proof.year !== undefined && Math.trunc(orderDateKey / 10000) !== proof.year) ||
-          parseOrderIdFromText(cardEvidence.header) !== orderId ||
-          parseOrderDateFromText(cardEvidence.header) !== orderDateKey) unresolved();
+      if (proof.seen.has(orderId.toLowerCase())) unresolved("CARD_ALREADY_SEEN");
+      if (proof.year !== undefined && Math.trunc(orderDateKey / 10000) !== proof.year)
+        unresolved("CARD_YEAR_MISMATCH");
+      if (parseOrderIdFromText(cardEvidence.header) !== orderId)
+        unresolved("CARD_HEADER_ID_MISMATCH");
+      if (parseOrderDateFromText(cardEvidence.header) !== orderDateKey)
+        unresolved("CARD_HEADER_DATE_MISMATCH");
       proof.seen.add(orderId.toLowerCase());
     }
     dates.push(orderDateKey);
@@ -633,7 +649,7 @@ async function readCurrentOrderPage(
           !previous &&
           [...cardKinds.values()].some((kind) => kind.digital === "excluded")
         )
-          unresolved();
+          unresolved("DIGITAL_DUPLICATE_EXCLUSION");
         try {
           await verifyDigitalUpgrade(
             targetPage,
@@ -746,7 +762,8 @@ async function readCurrentOrderPage(
       selectedIndexes.get(orderId) ??
       (selection?.orderOffset ?? 0) + selectedIndexes.size - previousCount;
     if (proof && selection && orderDateKey >= selection.startKey && orderDateKey <= selection.endKey &&
-        orderIndex >= selection.maxOrders) throw new ResilientExportError("ORDER_CAP_REACHED");
+        orderIndex >= selection.maxOrders)
+      throw discoveryFailure({ phase: "card", predicate: "ORDER_CAP", expectedCount: selection.maxOrders }, "ORDER_CAP_REACHED");
     const selected =
       selectedIndexes.has(orderId) ||
       !selection ||
@@ -931,7 +948,7 @@ export async function listOrdersWithCoverage(
 
   const filter = discoveryFilterForWindow(startDate, endDate, discoveryDate);
   const recent = filter === "last30";
-  const proof = {
+  const proof: NonNullable<OrderPageSelection["proof"]> = {
     year: recent ? undefined : year,
     seen: new Set<string>(),
     exclusions: [] as CoveredExclusion[],
@@ -953,17 +970,30 @@ export async function listOrdersWithCoverage(
   for (let index = 1; index <= MAX_RESILIENT_PAGES; index++) {
     const previousSize = proof.seen.size;
     const previousIds = new Set(proof.seen);
+    const pageContext = {
+      page: index, filter, cursor: cursor ?? null, previousDeclaredCount: declaredCount,
+    };
+    let navigationMismatch: DiscoveryRejection | undefined;
     const signals = await withNavigationProof(
       targetPage,
       (url) => {
-        const actual = listCursor(url, filter);
+        const { cursor: actual, rejection } = inspectListCursor(url, filter);
         if (!cursor && actual?.kind === "page" && actual.value === 0)
           return true;
-        return (
-          actual !== null &&
+        const matches = (
+          !rejection &&
           actual?.kind === cursor?.kind &&
           actual?.value === cursor?.value
         );
+        if (!matches) {
+          const selected = url.searchParams.get("timeFilter") ?? "";
+          navigationMismatch ??= {
+            predicate: "LIST_NAVIGATION_REJECTED", nextCursor: actual ?? null,
+            cursorRejection: rejection,
+            selectedFilter: /^(?:last30|year-\d{4})$/.test(selected) ? selected : "other",
+          };
+        }
+        return matches;
       },
       async () => {
         diagnostics.at("list", "LIST_NAVIGATION_FAILED");
@@ -983,11 +1013,25 @@ export async function listOrdersWithCoverage(
           orderOffset: selectedCount,
           cardKinds,
           proof,
+        }).catch((error: unknown): never => {
+          if (error instanceof DiagnosticError && error.stage === "list" && error.category === "validation")
+            attachDiscoveryDiagnostic(error, {
+              phase: "card", predicate: "LIST_CLASSIFICATION_REJECTED", listReason: error.reason,
+              cardIndex: proof.cardIndex, orderId: proof.orderId,
+            });
+          else if (error instanceof ResilientExportError)
+            attachDiscoveryDiagnostic(error, {
+              phase: "card", predicate: "LIST_CLASSIFICATION_REJECTED",
+              cardIndex: proof.cardIndex, orderId: proof.orderId,
+            });
+          throw error;
         });
         listed.push(...parsed.orders);
         selectedCount += parsed.orders.filter(inWindow).length;
         if (selectedCount >= MAX_RESILIENT_ORDERS)
-          throw new ResilientExportError("ORDER_CAP_REACHED");
+          throw discoveryFailure({
+            phase: "page-count", predicate: "ORDER_CAP", expectedCount: MAX_RESILIENT_ORDERS,
+          }, "ORDER_CAP_REACHED");
         const evidence = await readPageEvidence(
           targetPage,
           filter,
@@ -997,34 +1041,53 @@ export async function listOrdersWithCoverage(
         await requireResilientAuthentication(targetPage);
         return evidence;
       },
-    );
+    ).catch((error: unknown): never => {
+      if (error instanceof ResilientExportError && error.reason === "ROUTE_UNSAFE" && navigationMismatch)
+        attachDiscoveryDiagnostic(error, { phase: "navigation", ...navigationMismatch });
+      enrichDiscoveryDiagnostic(error, {
+        ...pageContext, observedCount: Math.min(proof.seen.size, 100000),
+        recordCount: Math.min(proof.seen.size - previousSize, 100000),
+      });
+      throw error;
+    });
     const records = proof.seen.size - previousSize;
     lastVisiblePage = Math.max(lastVisiblePage, signals.lastVisiblePage);
     pages.push({ page: index, records, cursor: cursor ?? null });
 
+    const evidence = {
+      ...pageContext, declaredCount: signals.declaredCount, observedCount: proof.seen.size,
+      recordCount: records, lastVisiblePage: Math.min(lastVisiblePage, 100000),
+      disabledNext: signals.disabledNext, nextPresent: !!signals.next,
+    };
+    const reject = (
+      phase: DiscoveryDiagnostic["phase"],
+      failure: DiscoveryRejection,
+    ): never => { throw discoveryFailure({ ...evidence, phase, ...failure }); };
     if (index === 1) declaredCount = signals.declaredCount;
-    if (
-      signals.recordIds.length !== records ||
-      signals.recordIds.some(
-        (id) => previousIds.has(id) || !proof.seen.has(id),
-      ) ||
-      records > 100 ||
-      (cursor?.kind === "startIndex" && records > 10) ||
-      declaredCount !== signals.declaredCount ||
-      (recent && declaredCount === null) ||
-      (declaredCount !== null && proof.seen.size > declaredCount) ||
-      (records === 0 && (index !== 1 || declaredCount !== 0 || !!signals.next))
-    )
-      throw new ResilientExportError("DISCOVERY_UNPROVEN");
+    if (signals.recordIds.length !== records)
+      reject("page-count", { predicate: "PAGE_RECORD_COUNT_MISMATCH", expectedCount: signals.recordIds.length });
+    const conflictingId = signals.recordIds.find((id) => previousIds.has(id) || !proof.seen.has(id));
+    if (conflictingId)
+      reject("page-count", { predicate: "PAGE_IDENTITY_SET_MISMATCH", orderId: conflictingId });
+    if (records > 100 || (cursor?.kind === "startIndex" && records > 10))
+      reject("page-count", { predicate: "PAGE_RECORD_BOUND", expectedCount: cursor?.kind === "startIndex" ? 10 : 100 });
+    if (declaredCount !== signals.declaredCount)
+      reject("page-count", { predicate: "DECLARED_COUNT_CHANGED" });
+    if (recent && declaredCount === null)
+      reject("page-count", { predicate: "DECLARED_COUNT_REQUIRED" });
+    if (declaredCount !== null && proof.seen.size > declaredCount)
+      reject("page-count", { predicate: "OBSERVED_COUNT_EXCEEDS_DECLARED" });
+    if (records === 0 && (index !== 1 || declaredCount !== 0 || !!signals.next))
+      reject("page-count", { predicate: "EMPTY_PAGE_UNPROVEN" });
 
     if (!signals.next) {
-      if (
-        index < lastVisiblePage ||
-        (declaredCount !== null && proof.seen.size !== declaredCount) ||
-        (!signals.disabledNext && (recent || declaredCount === null)) ||
-        (recent && currentAmazonDate() !== discoveryDate)
-      )
-        throw new ResilientExportError("DISCOVERY_UNPROVEN");
+      if (index < lastVisiblePage) reject("terminal", { predicate: "TERMINAL_LATER_ORDINAL" });
+      if (declaredCount !== null && proof.seen.size !== declaredCount)
+        reject("terminal", { predicate: "TERMINAL_COUNT_MISMATCH" });
+      if (!signals.disabledNext && (recent || declaredCount === null))
+        reject("terminal", { predicate: "TERMINAL_DISABLED_NEXT_REQUIRED" });
+      if (recent && currentAmazonDate() !== discoveryDate)
+        reject("terminal", { predicate: "DISCOVERY_DATE_CHANGED" });
       const orders = listed
         .filter(inWindow)
         .map(({ orderDateKey: _orderDateKey, ...order }) => order);
@@ -1053,19 +1116,18 @@ export async function listOrdersWithCoverage(
       };
     }
     if (declaredCount !== null && declaredCount <= proof.seen.size)
-      throw new ResilientExportError("DISCOVERY_UNPROVEN");
+      reject("next", { predicate: "NEXT_AFTER_DECLARED_COUNT" });
     if (index === MAX_RESILIENT_PAGES)
-      throw new ResilientExportError("PAGE_CAP_REACHED");
+      throw discoveryFailure({ ...evidence, phase: "next", predicate: "NEXT_PAGE_CAP" }, "PAGE_CAP_REACHED");
     const pageUrl = targetPage.url();
     const previous =
       cursor ?? listCursor(new URL(pageUrl), filter) ?? undefined;
-    ({ next, cursor } = advanceList(
-      signals.next,
-      pageUrl,
-      filter,
-      previous,
-      records,
-    ));
+    try {
+      ({ next, cursor } = advanceList(signals.next, pageUrl, filter, previous, records));
+    } catch (error) {
+      enrichDiscoveryDiagnostic(error, evidence);
+      throw error;
+    }
   }
   throw new ResilientExportError("PAGE_CAP_REACHED");
 }

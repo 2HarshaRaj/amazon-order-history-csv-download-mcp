@@ -3,12 +3,17 @@ import type { Locator } from "playwright";
 import { z } from "zod/v4";
 import { CREDIT_CARD_BILL_WIDGET_FINGERPRINT } from "./credit-card-bill-widget-fingerprint";
 import { DiagnosticError } from "./failure-diagnostics";
+import { attachDiscoveryDiagnostic, discoveryDiagnosticSchema } from "./resilient-discovery-diagnostics";
 
 // Public catalogue identity for the observed presentation. The independent
 // transaction type must also be present on the owned details action.
 export const CREDIT_CARD_BILL_ASIN = "B07X6GNBNT";
 const BILL_TYPE = "hfc_credit_card";
-const classification = z.enum(["none", "invalid", "verified"]);
+const rejection = discoveryDiagnosticSchema.pick({
+  predicate: true, matchCount: true, ownedScriptCount: true,
+  unownedScriptBytes: true, unownedScriptInCardShell: true,
+});
+const classification = z.union([z.enum(["none", "verified"]), rejection]);
 
 export function unverifiedCreditCardBill(): DiagnosticError {
   return new DiagnosticError(
@@ -29,7 +34,7 @@ export async function verifyCreditCardBillPaymentCard(
       async (
         root,
         { orderId, cardSelector, asin, billType, widgetFingerprint },
-      ) => {
+      ): Promise<"none" | "verified" | z.infer<typeof rejection>> => {
         const url = (el: Element): URL | undefined => {
           try {
             const href = el.getAttribute("href");
@@ -178,7 +183,7 @@ export async function verifyCreditCardBillPaymentCard(
           typeLinks.length !== 1 ||
           typeLinks[0] !== detailLink
         )
-          return "invalid";
+          return { predicate: "BILL_OWNED_ACTIONS" };
 
         const transaction = linkUrls.get(detailLink);
         const payment = linkUrls.get(payLink);
@@ -190,7 +195,7 @@ export async function verifyCreditCardBillPaymentCard(
           payment.pathname.split("/")[3].length !== 11 ||
           !publicRefOnly(payment)
         )
-          return "invalid";
+          return { predicate: "BILL_TRANSACTION_OR_PAYMENT_ROUTE" };
         // Only the exact type and identity establish proof. The remaining
         // observed parameters are scoped metadata, never returned.
         const query = [...transaction.searchParams];
@@ -212,7 +217,7 @@ export async function verifyCreditCardBillPaymentCard(
           ) ||
           query.some(([, value]) => !/^[\x21-\x7e]{1,512}$/.test(value))
         )
-          return "invalid";
+          return { predicate: "BILL_TRANSACTION_QUERY", matchCount: query.length };
 
         let body: Element | null = title;
         while (body && !body.contains(payLink)) body = body.parentElement;
@@ -224,7 +229,7 @@ export async function verifyCreditCardBillPaymentCard(
           header.contains(body) ||
           !body.contains(title.closest(".yohtmlc-product-title"))
         )
-          return "invalid";
+          return { predicate: "BILL_BODY_OWNERSHIP" };
         const catalogue = links.filter((link) =>
           /\/(?:dp|gp\/product)\//i.test(linkUrls.get(link)?.pathname ?? ""),
         );
@@ -248,7 +253,7 @@ export async function verifyCreditCardBillPaymentCard(
             );
           })
         )
-          return "invalid";
+          return { predicate: "BILL_CATALOGUE_BINDING", matchCount: catalogue.length };
 
         const item = title.closest(".a-fixed-left-grid-col.a-col-right");
         const titleSlot = title.closest(".yohtmlc-product-title");
@@ -295,7 +300,7 @@ export async function verifyCreditCardBillPaymentCard(
           image.getAttribute("tabindex") !== "-1" ||
           title.getAttribute("aria-hidden") !== "false"
         )
-          return "invalid";
+          return { predicate: "BILL_DESCRIPTOR_OR_IMAGE" };
 
         // Recognize the only text-bearing header rows by their observed
         // ownership and roles. The shared list code separately binds the date.
@@ -348,7 +353,7 @@ export async function verifyCreditCardBillPaymentCard(
           !current(idLabel) ||
           !current(idValue)
         )
-          return "invalid";
+          return { predicate: "BILL_HEADER_FIELDS" };
 
         const stack = payLink.closest(".a-button-stack.a-spacing-mini");
         const widget = payLink.closest(".yo-collapsible-actions");
@@ -396,14 +401,14 @@ export async function verifyCreditCardBillPaymentCard(
           !prompt?.matches("span.a-expander-prompt") ||
           raw(prompt) !== "More options"
         )
-          return "invalid";
+          return { predicate: "BILL_WIDGET_CONTROLS" };
         let toggleData: unknown;
         try {
           toggleData = JSON.parse(
             expanderLink.getAttribute("data-a-expander-toggle") ?? "",
           );
         } catch {
-          return "invalid";
+          return { predicate: "BILL_WIDGET_TOGGLE_JSON" };
         }
         if (
           !toggleData ||
@@ -416,7 +421,7 @@ export async function verifyCreditCardBillPaymentCard(
           toggleData.collapse_prompt !== "See less" ||
           Object.keys(toggleData).length !== 3
         )
-          return "invalid";
+          return { predicate: "BILL_WIDGET_TOGGLE_FIELDS" };
 
         // Account for the widget's non-rendered stylesheet and script
         // without running or returning either payload.
@@ -424,25 +429,40 @@ export async function verifyCreditCardBillPaymentCard(
         const scripts = root.querySelectorAll("script");
         const style = styles[0];
         const script = scripts[0];
+        if (styles.length !== 1)
+          return { predicate: "BILL_WIDGET_STYLE_COUNT", matchCount: styles.length };
+        if (scripts.length !== 1) {
+          const unowned = Array.from(scripts).filter((el) => el.parentElement !== stack);
+          const extra = unowned.length === 1 ? unowned[0] : undefined;
+          const source = extra?.textContent;
+          return {
+            predicate: "BILL_WIDGET_SCRIPT_COUNT", matchCount: scripts.length,
+            ownedScriptCount: scripts.length - unowned.length,
+            unownedScriptBytes: source != null && source.length <= 400000
+              ? Math.min(new TextEncoder().encode(source).byteLength, 400000) : undefined,
+            unownedScriptInCardShell: extra?.parentElement?.matches("div.a-box-group.a-spacing-base"),
+          };
+        }
+        if (style.parentElement !== stack)
+          return { predicate: "BILL_WIDGET_STYLE_OWNERSHIP" };
+        if (script.parentElement !== stack)
+          return { predicate: "BILL_WIDGET_SCRIPT_OWNERSHIP", ownedScriptCount: 0 };
+        if (script.attributes.length)
+          return { predicate: "BILL_WIDGET_SCRIPT_ATTRIBUTES", matchCount: script.attributes.length };
         if (
-          styles.length !== 1 ||
-          scripts.length !== 1 ||
-          style.parentElement !== stack ||
-          script.parentElement !== stack ||
           style.attributes.length ||
-          script.attributes.length ||
           (style.textContent ?? "").replace(/\s/g, "").replace(/;}/g, "}") !==
             ".yo-collapsible-actions__list>li:nth-child(n+4){display:none}" +
               ".yo-collapsible-actions--expanded.yo-collapsible-actions__list>li:nth-child(n+4){display:list-item}"
         )
-          return "invalid";
+          return { predicate: "BILL_WIDGET_STYLE_CONTENT" };
         const source = script.textContent;
         if (source === null || source.length > widgetFingerprint.byteLength)
-          return "invalid";
+          return { predicate: "BILL_WIDGET_SCRIPT_LENGTH" };
         // Hash the complete DOM text, including whitespace and comments.
         const scriptBytes = new TextEncoder().encode(source);
         if (scriptBytes.byteLength !== widgetFingerprint.byteLength)
-          return "invalid";
+          return { predicate: "BILL_WIDGET_SCRIPT_LENGTH" };
 
         const textFields = new Set([
           ...date,
@@ -530,13 +550,13 @@ export async function verifyCreditCardBillPaymentCard(
                 )
               ))
           )
-            return "invalid";
+            return { predicate: "BILL_UNACCOUNTED_ELEMENT" };
           const css = getComputedStyle(element);
           if (
             css.backgroundImage !== "none" ||
             (css.maskImage && css.maskImage !== "none")
           )
-            return "invalid";
+            return { predicate: "BILL_UNACCOUNTED_IMAGE_STYLE" };
           const texts = Array.from(element.childNodes).filter(
             (node) =>
               node.nodeType === Node.TEXT_NODE && Boolean(norm(node.nodeValue)),
@@ -554,13 +574,13 @@ export async function verifyCreditCardBillPaymentCard(
               (node) => node.nodeType === Node.COMMENT_NODE,
             )
           )
-            return "invalid";
+            return { predicate: "BILL_UNACCOUNTED_TEXT" };
         }
         const hash = await crypto.subtle.digest("SHA-256", scriptBytes);
         const digest = Array.from(new Uint8Array(hash), (byte) =>
           byte.toString(16).padStart(2, "0"),
         ).join("");
-        return digest === widgetFingerprint.sha256 ? "verified" : "invalid";
+        return digest === widgetFingerprint.sha256 ? "verified" : { predicate: "BILL_WIDGET_SCRIPT_DIGEST" };
       },
       {
         orderId,
@@ -575,7 +595,10 @@ export async function verifyCreditCardBillPaymentCard(
       throw unverifiedCreditCardBill();
     });
   const parsed = classification.safeParse(result);
-  if (!parsed.success || parsed.data === "invalid")
-    throw unverifiedCreditCardBill();
+  if (!parsed.success) throw unverifiedCreditCardBill();
+  if (typeof parsed.data !== "string")
+    throw attachDiscoveryDiagnostic(unverifiedCreditCardBill(), {
+      phase: "card", ...parsed.data,
+    });
   return parsed.data === "verified";
 }
