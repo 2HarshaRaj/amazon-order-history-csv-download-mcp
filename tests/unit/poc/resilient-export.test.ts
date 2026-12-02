@@ -1,5 +1,6 @@
 import { readFile, readdir, rm, writeFile } from "fs/promises";
-import { join } from "path";
+import fs from "node:fs";
+import { join, resolve, sep } from "path";
 import { makeTestDirectory } from "../../helpers/temp-directory";
 import {
   parseCliOptions,
@@ -26,6 +27,7 @@ import {
   UnresolvedOrderError,
 } from "../../../src/poc/resilient-proof";
 import { resilientRetailFailure } from "../../../src/poc/resilient-retail-diagnostics";
+import { captureExceptions } from "../../../src/poc/fatal-evidence";
 
 const batchId = "01234567-89ab-4cde-8f01-234567890abc";
 const startDate = "2026-01-02",
@@ -402,6 +404,20 @@ test("writes bounded exception and cause fields and redacts secrets before persi
     expect(log).not.toHaveBeenCalled();
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a frame imitating a generated file cannot resolve a map outside the compiled tree", () => {
+  const error = new Error("Synthetic failure");
+  const generated = resolve(__dirname, "../../../dist");
+  error.stack = "Error: Synthetic failure\n    at synthetic (" +
+    generated + sep + ".." + sep + "outside.js:1:1)";
+  const stat = jest.spyOn(fs, "lstatSync");
+  try {
+    expect(captureExceptions(error)[0].message).toBe("Synthetic failure");
+    expect(stat.mock.calls.some(([file]) => String(file).endsWith("outside.js.map"))).toBe(false);
+  } finally {
+    stat.mockRestore();
   }
 });
 

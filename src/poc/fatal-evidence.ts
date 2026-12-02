@@ -1,5 +1,5 @@
 import { z } from "zod/v4";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { SourceMap } from "node:module";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
@@ -53,7 +53,7 @@ export function sanitizeExceptionText(value: string, limit: number): string {
         )
         .replace(/\b[\w_+/=-]{32,}\b/g, (match) =>
           /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(match) ||
-          /^[A-Z_]+$/.test(match)
+          /^[A-Z]+(?:_[A-Z]+)+$/.test(match)
             ? match
             : OMITTED,
         )
@@ -231,24 +231,36 @@ export type FatalEvidence = z.infer<typeof fatalEvidenceSchema>;
 const projectRoot = resolve(__dirname, "../..");
 const generatedRoot = resolve(projectRoot, "dist");
 
-function originalLocation(file: string, line: number, column: number): { file: string; line: number; column: number } {
+function originalLocation(
+  file: string,
+  line: number,
+  column: number,
+): { file: string; line: number; column: number } {
   // Node may have loaded the entry module and its imports before source maps
   // were enabled. Read the build's own map for those generated frames.
-  if (isAbsolute(file) && file.startsWith(generatedRoot + sep) &&
-      /^[-\w .\\/]+\.js$/.test(relative(generatedRoot, file))) {
+  const generatedFile = isAbsolute(file) ? resolve(file) : undefined;
+  if (
+    generatedFile?.startsWith(generatedRoot + sep) &&
+    /^[-\w .\\/]+\.js$/.test(relative(generatedRoot, generatedFile))
+  ) {
     try {
-      const map = new SourceMap(JSON.parse(readFileSync(file + ".map", "utf8")));
-      const origin = map.findOrigin(line, column);
-      if ("fileName" in origin) {
-        file = resolve(dirname(file), origin.fileName);
-        line = origin.lineNumber;
-        column = origin.columnNumber;
+      const mapPath = generatedFile + ".map";
+      const mapFile = lstatSync(mapPath);
+      if (mapFile.isFile() && mapFile.size <= 2 * 1024 * 1024) {
+        const map = new SourceMap(JSON.parse(readFileSync(mapPath, "utf8")));
+        const origin = map.findOrigin(line, column);
+        if ("fileName" in origin) {
+          file = resolve(dirname(generatedFile), origin.fileName);
+          line = origin.lineNumber;
+          column = origin.columnNumber;
+        }
       }
     } catch {
       // Keep the generated location when the optional map is unavailable.
     }
   }
-  if (file.startsWith(projectRoot + sep)) file = relative(projectRoot, file).split(sep).join("/");
+  if (file.startsWith(projectRoot + sep))
+    file = relative(projectRoot, file).split(sep).join("/");
   return { file, line, column };
 }
 
@@ -259,7 +271,9 @@ function sourceFrame(stack: string): z.infer<typeof sourceSchema> | undefined {
     const [, name, file, line, column] = match;
     const source = sourceSchema.safeParse({
       ...originalLocation(file, Number(line), Number(column)),
-      function: name ? sanitizeExceptionText(name.replace(/^async /, ""), 180) : undefined,
+      function: name
+        ? sanitizeExceptionText(name.replace(/^async /, ""), 180)
+        : undefined,
     });
     if (source.success) return source.data;
   }
@@ -296,7 +310,8 @@ export function captureExceptions(
     const rawStack = field("stack");
     const stack = text(rawStack, MAX_STACK);
     const code = field("code");
-    const source = typeof rawStack === "string" ? sourceFrame(rawStack) : undefined;
+    const source =
+      typeof rawStack === "string" ? sourceFrame(rawStack) : undefined;
     const cause = field("cause");
     const omissions: z.infer<typeof exceptionSchema>["omissions"] = [];
     if (!message) omissions.push("message");

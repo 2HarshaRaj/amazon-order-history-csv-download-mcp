@@ -787,8 +787,6 @@ async function readCurrentOrderPage(
         selectedIndexes.set(orderId, orderIndex);
         diagnostics?.select(order, orderIndex);
       }
-      if (wallet === "unverified")
-        diagnostics?.note("list", "LIST_WALLET_LABEL_UNVERIFIED");
       if (wallet === "unavailable")
         diagnostics?.note("list", "LIST_WALLET_EVIDENCE_UNAVAILABLE");
       await recordWalletCardDiagnostic(
