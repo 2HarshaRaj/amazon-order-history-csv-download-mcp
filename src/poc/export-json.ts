@@ -26,7 +26,7 @@ import {
 import { validateNowUrl } from "./amazon-now";
 import { NOW_LINE_TOTAL_ONLY } from "./now-line-total";
 import { BATCH_ID, isBoundOutput, RESILIENT_KIND, RESILIENT_VERSION, resultCounts, type ResilientOutcome, type ResilientResult, validateResilientResult, validateVerifiedOrder, writeResilientResult } from "./resilient-contract";
-import { currentAmazonDate, ResilientExportError, UnresolvedOrderError } from "./resilient-proof";
+import { currentAmazonDate, ResilientExportError, UnresolvedOrderError, type OrderLocalReason } from "./resilient-proof";
 
 const MAX_ORDERS = 50;
 const DEFAULT_MAX_ORDERS = 20;
@@ -577,7 +577,10 @@ interface ResilientDependencies {
   close: typeof closeBrowser;
   write: typeof writeResilientResult;
   reportFatal?: (report: FailureReport) => Promise<void>;
+  reportPending?: (report: FailureReport) => Promise<void>;
 }
+
+const REPORT_UNAVAILABLE = "Owner-local failure report unavailable; check local permissions and storage (README).";
 
 async function retainFatalReport(
   diagnostics: FailureDiagnostics,
@@ -591,7 +594,7 @@ async function retainFatalReport(
     await write(await diagnostics.fatalReport(error, phase, authentication));
   } catch {
     // The consumer recognizes only lines beginning with AMAZON_RESILIENT_ as protocol markers.
-    log("Owner-local failure report unavailable; check local permissions and storage (README).");
+    log(REPORT_UNAVAILABLE);
   }
 }
 
@@ -601,12 +604,21 @@ export async function runResilientExport(
   options: ResilientCliOptions,
   dependencies: ResilientDependencies = {
     discover: listOrdersWithCoverage, extract: extractResilientOrder,
-    close: closeResilientBrowser, write: writeResilientResult, reportFatal: writeFailureReport,
+    close: closeResilientBrowser, write: writeResilientResult,
+    reportFatal: writeFailureReport, reportPending: writeFailureReport,
   },
   log: (message: string) => void = console.error,
 ): Promise<ResilientResult> {
   const trace = new FailureDiagnostics();
   let phase: FatalPhase = "discovery";
+  const retainPending = async (reason: OrderLocalReason): Promise<void> => {
+    if (!dependencies.reportPending) return;
+    try {
+      await dependencies.reportPending(trace.pendingReport(reason));
+    } catch {
+      log(REPORT_UNAVAILABLE);
+    }
+  };
   try {
     const discoveryDate = currentAmazonDate();
     const { orders, exclusions, coverage } = await dependencies.discover(
@@ -627,6 +639,7 @@ export async function runResilientExport(
       } catch (error) {
         if (!(error instanceof UnresolvedOrderError)) throw error;
         outcomes.push({ ...identity, status: "unresolved", scope: "order", reason: error.reason });
+        await retainPending(error.reason);
         continue;
       }
       let order: JsonOrder;
@@ -639,6 +652,7 @@ export async function runResilientExport(
         if (!(error instanceof DiagnosticError) || error.stage !== "reconciliation" ||
             error.reason !== "TOTAL_MISMATCH" || error.category !== "validation") throw error;
         outcomes.push({ ...identity, status: "unresolved", scope: "order", reason: "TOTAL_MISMATCH" });
+        await retainPending("TOTAL_MISMATCH");
         continue;
       }
       trace.at("validation", "RESULT_INVALID");

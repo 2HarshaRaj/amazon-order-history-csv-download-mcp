@@ -278,11 +278,12 @@ test.each([
 test("failed diagnostic reporting and cleanup preserve the original retail fatal", async () => {
   const d = scenario();
   const diagnostic = {
-    stage: "retail-comparison",
-    reason: "RETAIL_NAME_MISMATCH",
+    stage: "retail-scope",
+    reason: "RETAIL_PRODUCT_IDENTITY_CONFLICT",
     rowIndex: 0,
     rowCount: 1,
-    itemCount: 1,
+    expectedAsin: "B000000001",
+    actualAsin: "B000000002",
   } as const;
   const fatal = resilientRetailFailure(diagnostic);
   const report = jest.fn().mockRejectedValue(new Error("Synthetic writer failure"));

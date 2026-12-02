@@ -150,7 +150,7 @@ const routeSchema = z
       (route.startsWith("/") &&
         diagnosticRoute("https://amazon.in" + route) === route),
   );
-const navigationSchema = z.strictObject({
+export const navigationSchema = z.strictObject({
   event: z.enum([
     "expected",
     "request",
@@ -206,6 +206,7 @@ export const fatalEvidenceSchema = z.strictObject({
       candidateCount: z.int().nonnegative().optional(),
       expectedSummaryCount: z.literal(1).optional(),
       expectedCurrency: z.literal("INR").optional(),
+      expectedTotalPaise: z.int().nonnegative().optional(),
       actualTotalsPaise: z.array(z.int()).max(10).optional(),
       absenceAllowed: z.boolean().optional(),
     })

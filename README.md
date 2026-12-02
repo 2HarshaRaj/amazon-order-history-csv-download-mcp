@@ -824,7 +824,7 @@ or file contents. Reports use owner-only Windows ACLs (via local PowerShell) or
 POSIX directory/file modes `0700`/`0600`. If access cannot be restricted, the
 report is not written. Do not relax permissions to make reporting work.
 
-Each strict export and resilient retail diagnostic write applies the shared
+Strict export reports and resilient fatal and pending reports apply the shared
 30-day retention limit, with a maximum of 50 managed files at 128 KiB each
 (6.25 MiB total). Strict reports cap item/adjustment lines at 100
 and technical events/timings at 200; `truncated` flags omitted evidence. The
@@ -926,7 +926,7 @@ or the same line with `partial`. A fatal exit emits
 message for authentication. These lines contain counts and fixed codes.
 Treat missing, conflicting, or unknown exit/status evidence as fatal.
 
-#### Owner-local fatal diagnostics
+#### Owner-local fatal and pending diagnostics
 
 A resilient fatal produces one report in the [protected failure directory](#failure-diagnostics).
 Inspect `failure` for the typed stage, reason and category, and `fatal` for
@@ -939,15 +939,21 @@ bounded selector counts and recognized merchandise titles before browser cleanup
 Missing or unsafe fields are omitted. The report marks unavailable DOM,
 unusable sections and truncated content.
 
-Existing discovery and retail checks contribute nested `discovery` and `retail`
+Discovery and retail checks contribute nested `discovery` and `retail`
 evidence. Discovery records the first rejected predicate, filter, current page,
-cursor and known counts. Retail records the first rejected DOM or comparison
-predicate and available line indexes and counts. Relevant actual and expected
-retail values appear in `fatal.comparison`. Share only fixed codes and counts.
+cursor and known counts. Retail records the failed scope or owned field, row
+index, counts, expected semantics or value, and bounded actual representations.
+Excerpts use a field vocabulary allowlist and carry omission or truncation
+flags. Pending orders produce individual reports under the same ACL, retention
+and size limits. Their `pending` section records the reason, bounded navigation
+and available order-total proof. Evidence is captured before advancing to the
+next order and stays owner-local even if the batch later fails. Share only
+fixed codes and counts.
 
-A report write failure emits the fixed owner-local report warning to stderr.
-The PAL consumer still receives one `AMAZON_RESILIENT_FATAL` marker with
-exit 1. A fatal run withholds the envelope and preserves previous output.
+A report write failure emits the fixed owner-local report warning to stderr
+and preserves the run's disposition. A fatal run emits one
+`AMAZON_RESILIENT_FATAL` marker with exit 1, withholds the envelope and
+preserves previous output.
 Browser shutdown and output failures use the same protected reporter.
 
 #### Discovery and historical retry
@@ -1083,11 +1089,27 @@ path is /gp/your-account/order-details. The Now paths are
 `amazon-now-verified-line-total-only`, subject to its existing shape rules.
 Adjustments use `order-detail-summary` or `amazon-now-bill-summary`.
 
-Resilient mode positively corroborates the modern conventional purchased-item
-layout and each owned INR price. Legacy generic item/invoice fallbacks remain
-in strict mode. Unproven alternative normal item layouts fail globally in this
-version. The existing verified ordinary cancellation and Amazon Now monetary
-rules remain in force. Resilient unresolved outcomes never contain a partially
+The resilient conventional retail reader takes one bounded snapshot of the
+modern `purchasedItems` containers and their owned rows. It preserves DOM order
+and separate lines for repeated ASINs and explicit zero-value items. Every row
+needs a current product identity. Quantity accepts equivalent positive safe
+integers such as `Qty 1`, `Quantity: 1.0` and `1 unit`. An omitted badge means one
+only in this recognized layout. A declared field must be readable and agree
+with other owned declarations. The reader requires explicit current INR unit
+prices with agreement across visible and accessible evidence. When present, an
+owned line total must match the quantity and unit price in paise. Basket
+reconciliation still runs independently with one-paise tolerance.
+For layouts without a separate line total, the emitted total comes from the
+independently evidenced unit price and quantity. The basket total alone cannot
+establish either row fact.
+
+Unproven merchandise scope or identity is fatal. Ambiguous owned quantities and
+prices on healthy, same-order conventional details with a verified Grand Total
+can be pending after complete discovery. Final navigation and page health are
+required for those outcomes. A later fatal failure prevents batch publication.
+Legacy item and invoice fallbacks remain available in strict mode. The existing
+verified ordinary cancellation and Amazon Now monetary rules still apply.
+Resilient unresolved outcomes never contain a partially
 assembled order, exception message, private route token, or inferred amount.
 The envelope contains private IDs and ordinary validated item facts and must
 remain owner-local. The only legacy-shaped document PAL may pass to its
@@ -1101,6 +1123,7 @@ the unresolved set stay outside that consumer.
 | --- | --- | --- |
 | Order | `HFC_VOUCHER_UNSUPPORTED` | Owned Google Play voucher and exact same-order HFC route reach the verified transaction-details presentation. Purchase facts remain unsupported. |
 | Order | `NOW_CANCELLATION_UNSUPPORTED` | Owned full cancellation reaches same-order Now tracking with a matching rendered identity and cancellation evidence. |
+| Order | `RETAIL_ITEM_FACTS_UNVERIFIED` | Proven conventional retail scope and identities, an authoritative detail total and healthy final same-order navigation, with specific owned quantity or price evidence missing, unusable or contradictory. |
 | Order | `TOTAL_MISMATCH` | The existing per-order validator rejects reconciliation of returned, separately read facts. The same error from an extractor is fatal. |
 | Fatal | `ARGUMENT_INVALID` | Invalid CLI request, including cross-year requests or output binding. |
 | Fatal | `AUTHENTICATION_REQUIRED` | Sign-in, an access challenge, or rejected authentication. |
@@ -1185,6 +1208,18 @@ outcome for every selected order. For example, an enabled Next after page 20
 returns exit `1` with `AMAZON_RESILIENT_FATAL PAGE_CAP_REACHED` and no new
 result. Synthetic browser validation establishes only the tested evidence
 shapes. Authenticated rollout and paired PAL deployment require separate approval.
+
+#### Phase 1 compatibility and rollback
+
+Phase 1 retains schema version 3, the envelope, markers and verified record
+shape. `RETAIL_ITEM_FACTS_UNVERIFIED` expands a closed enum. Older PAL readers
+reject envelopes and persisted queue entries containing the new reason. Live
+use requires a separately reviewed PAL companion release that accepts the
+reason, verifies queue, state and receipt behavior, and pins the exact reviewed
+producer tree. The producer candidate can be reviewed and tested offline first.
+For rollback, keep a consumer that accepts any reasons already persisted until
+the saved queue, state and receipts and the intended rollback versions are
+verified compatible. Rolling the producer back alone leaves persisted reasons in place.
 
 ## Supported Regions
 

@@ -6,6 +6,7 @@ export const MAX_RESILIENT_ORDERS = 50;
 export const ORDER_LOCAL_REASONS = [
   "HFC_VOUCHER_UNSUPPORTED",
   "NOW_CANCELLATION_UNSUPPORTED",
+  "RETAIL_ITEM_FACTS_UNVERIFIED",
   "TOTAL_MISMATCH",
 ] as const;
 export type OrderLocalReason = (typeof ORDER_LOCAL_REASONS)[number];
@@ -135,14 +136,20 @@ export function isChallengeUrl(url: URL): boolean {
 export async function withNavigationProof<T>(
   page: Page,
   allows: (url: URL) => boolean,
-  operation: () => Promise<T>,
+  operation: (requireStableDocument: () => void) => Promise<T>,
   trace?: Pick<import("./failure-diagnostics").FailureDiagnostics, "navigation">,
 ): Promise<T> {
   let failure: GlobalReason | undefined;
+  let documentMustStayStable = false;
   const reject = (reason: GlobalReason): void => {
     failure = failure === "ROUTE_UNSAFE" ? failure : reason;
   };
   const check = (value: string): void => {
+    // Chromium may commit its own error document after a failed main request.
+    if (value === "chrome-error://chromewebdata/") {
+      if (!failure) reject("SYSTEMIC_FAILURE");
+      return;
+    }
     const url = amazonUrl(value);
     if (!url || (!isChallengeUrl(url) && !allows(url))) {
       trace?.navigation("rejected", value);
@@ -156,6 +163,7 @@ export async function withNavigationProof<T>(
     if (main(value)) {
       trace?.navigation("request", value.url());
       check(value.url());
+      if (documentMustStayStable && !failure) reject("SYSTEMIC_FAILURE");
     }
   };
   const response = (value: Response): void => {
@@ -173,6 +181,7 @@ export async function withNavigationProof<T>(
     if (frame === page.mainFrame()) {
       trace?.navigation("committed", frame.url());
       check(frame.url());
+      if (documentMustStayStable && !failure) reject("SYSTEMIC_FAILURE");
     }
   };
   const crashed = (): void => {
@@ -186,7 +195,7 @@ export async function withNavigationProof<T>(
   page.on("crash", crashed);
   let result: T;
   try {
-    result = await operation();
+    result = await operation(() => { documentMustStayStable = true; });
     if (page.isClosed()) reject("SYSTEMIC_FAILURE");
     check(page.url());
   } catch (error) {

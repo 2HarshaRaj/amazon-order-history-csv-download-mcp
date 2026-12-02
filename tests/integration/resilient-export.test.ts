@@ -6,7 +6,6 @@ import {
   type FailureReport,
   writeDiscoveryDiagnostic,
   writeFailureReport,
-  writeResilientRetailDiagnostic,
 } from "../../src/poc/failure-diagnostics";
 import { join } from "path";
 import { Browser, BrowserContext, chromium } from "playwright";
@@ -197,6 +196,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     override: Partial<ResilientCliOptions> = {},
     report = jest.fn(async (_diagnostic: ResilientRetailDiagnostic) => {}),
     reportDiscovery = jest.fn(async (_diagnostic: DiscoveryDiagnostic) => {}),
+    reportPending = jest.fn(async (_report: FailureReport) => {}),
   ) => {
     const write = jest.fn(async () => {});
     const close = jest.fn(closeResilientBrowser);
@@ -207,6 +207,7 @@ testBrowser("resilient producer with offline Chromium", () => {
       report,
       reportDiscovery,
       fatalReports,
+      reportPending,
       promise: runResilientExport(
         { ...options, ...override },
         {
@@ -219,6 +220,7 @@ testBrowser("resilient producer with offline Chromium", () => {
             if (fatal.retail) await report(fatal.retail);
             if (fatal.discovery) await reportDiscovery(fatal.discovery);
           },
+          reportPending,
         },
       ),
     };
@@ -1297,50 +1299,218 @@ testBrowser("resilient producer with offline Chromium", () => {
     ]);
   }, 15000);
 
-  test("an absent price cannot be synthesized to reconcile a zero order", async () => {
-    respond = (url) =>
-      isList(url)
-        ? { html: card(1, 3, "", "", "Total ₹0.00") + end }
-        : {
-            html:
-              "<div>Order # " +
-              id(1) +
-              '</div><div id="od-subtotals"><div class="a-row">Grand Total ₹0.00</div></div>' +
-              '<div data-component="purchasedItems"><div data-component="itemTitle"><a href="/dp/B000000091">Synthetic unpriced product</a></div></div>',
-          };
-    const directory = await makeTestDirectory("resilient-retail-fatal-");
+  const pendingDetail = (url: URL, quantity = "1-2"): Reply => ({
+    html: conventional(url).html!.replace(
+      '<div data-component="unitPrice">',
+      '<div data-component="quantity">' + quantity + '</div><div data-component="unitPrice">',
+    ),
+  });
+  const pendingOutcome = (n: number): object => ({
+    orderId: id(n), orderDate: "2026-09-03",
+    status: "unresolved", scope: "order", reason: "RETAIL_ITEM_FACTS_UNVERIFIED",
+  });
+
+  test("mixed orders retain separately attributed pending evidence before resetting the trace", async () => {
+    respond = url => isList(url) ? { html: card(1) + card(2) + card(3) + end } :
+      url.searchParams.get("orderID") === id(2) ? conventional(url) :
+      pendingDetail(url, url.searchParams.get("orderID") === id(1) ? "1-2" : "Qty: 3.5");
+    const testRun = run();
+    const result = await testRun.promise;
+    expect(result.disposition).toBe("partial");
+    expect(result.counts).toMatchObject({ selected: 3, verified: 1, unresolved: 2, excluded: 0 });
+    expect(result.outcomes).toEqual([
+      pendingOutcome(1), expect.objectContaining({ orderId: id(2), status: "verified" }), pendingOutcome(3),
+    ]);
+    expect(testRun.write).toHaveBeenCalledTimes(1);
+    expect(testRun.reportPending.mock.calls.map(([report]) => report)).toMatchObject([
+      { order: { orderId: id(1), orderIndex: 0 }, pending: { reason: "RETAIL_ITEM_FACTS_UNVERIFIED",
+        detailTotal: { expectedOrderId: id(1), actualOrderId: id(1), actualTotalsPaise: [122500] },
+        navigation: expect.arrayContaining([expect.objectContaining({ event: "response", status: 200 })]) },
+        retail: { rowIndex: 0, rowCount: 1, expected: "positive-integer", actual: [{ excerpt: "1-2" }] } },
+      { order: { orderId: id(3), orderIndex: 2 },
+        retail: { rowIndex: 0, actual: [{ excerpt: "Qty: 3.5" }] } },
+    ]);
+    expect(testRun.fatalReports).toHaveLength(0);
+  });
+
+  test("missing price stays pending when a fabricated zero would reconcile, using the protected writer", async () => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹0.00") + end } : {
+      html: "<div>Order # " + id(1) + '</div><div id="od-subtotals"><div class="a-row">Grand Total ₹0.00</div></div>' +
+        '<div data-component="purchasedItems"><div data-component="itemTitle"><a href="/dp/B000000091">Synthetic unpriced product</a></div></div>',
+    };
+    const directory = await makeTestDirectory("resilient-retail-pending-");
     const reports = join(directory, "failure-reports");
-    const output = join(
-      directory,
-      "amazon-resilient-results",
-      batchId + ".json",
-    );
-    const report = jest.fn((diagnostic: ResilientRetailDiagnostic) =>
-      writeResilientRetailDiagnostic(diagnostic, reports),
-    );
+    const reportPending = jest.fn((report: FailureReport) => writeFailureReport(report, reports));
     try {
-      const testRun = run({ output }, report);
-      await expect(testRun.promise).rejects.toMatchObject({
-        reason: "SYSTEMIC_FAILURE",
-        message: "SYSTEMIC_FAILURE",
-      });
+      const testRun = run({}, undefined, undefined, reportPending);
+      const result = await testRun.promise;
+      expect(result.disposition).toBe("partial");
+      expect(result.counts).toMatchObject({ selected: 1, verified: 0, unresolved: 1 });
+      expect(result.outcomes).toEqual([pendingOutcome(1)]);
+      expect(testRun.write).toHaveBeenCalledTimes(1);
       expect(testRun.close).toHaveBeenCalledTimes(1);
-      expect(report).toHaveBeenCalledTimes(1);
-      expect(testRun.write).not.toHaveBeenCalled();
-      await expect(access(output)).rejects.toMatchObject({ code: "ENOENT" });
       const files = await readdir(reports);
       expect(files).toHaveLength(1);
-      expect(files[0]).toMatch(/^failure-.*\.json$/);
-      expect(JSON.parse(await readFile(join(reports, files[0]), "utf8"))).toEqual({
-        stage: "retail-dom",
-        reason: "RETAIL_PRICE_COUNT",
-        rowIndex: 0,
-        rowCount: 1,
-        itemCount: 1,
-        matchCount: 0,
+      const report = JSON.parse(await readFile(join(reports, files[0]), "utf8"));
+      expect(report).toMatchObject({
+        pending: { reason: "RETAIL_ITEM_FACTS_UNVERIFIED" },
+        retail: { stage: "retail-field", reason: "RETAIL_PRICE_EVIDENCE_MISSING",
+          rowIndex: 0, rowCount: 1, actual: [], expected: "current-inr-unit-price" },
       });
+      expect(report.fatal).toBeUndefined();
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
   }, 15000);
+
+  test("pending report write failure preserves an all-pending result", async () => {
+    respond = url => isList(url) ? { html: card(1) + card(2) + end } : pendingDetail(url);
+    const reportPending = jest.fn().mockRejectedValue(new Error("Synthetic private filesystem error"));
+    const log = jest.spyOn(console, "error").mockImplementation(() => {});
+    const testRun = run({}, undefined, undefined, reportPending);
+    const result = await testRun.promise;
+    expect(result.outcomes).toEqual([pendingOutcome(1), pendingOutcome(2)]);
+    expect(testRun.write).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls).toEqual(Array(2).fill([
+      "Owner-local failure report unavailable; check local permissions and storage (README).",
+    ]));
+  });
+
+  test("stable line indexes and adjustment signs survive same-ASIN and zero-value rows", async () => {
+    const purchase = '<div data-component="purchasedItems">' +
+      [["B000000201", "₹600.00"], ["B000000201", "₹620.00"], ["B000000202", "₹0.00"]]
+        .map(([asin, amount]) => '<div class="a-fixed-left-grid">' +
+          '<div data-component="itemTitle"><a href="/dp/' + asin + '">Fictional item</a></div>' +
+          '<div data-component="unitPrice">' + amount + '</div></div>').join("") +
+      '</div>';
+    respond = url => isList(url) ? { html: card(1) + end } : {
+      html: conventional(url).html!.split('<div data-component="purchasedItems">')[0]
+        .replace("Marketplace Fee:</div><div>₹5.00", "Marketplace Fee:</div><div>₹6.00")
+        .replace('<div class="a-row" id="grand-total-row">',
+          '<div class="a-row"><div>Promotion:</div><div>-₹1.00</div></div><div class="a-row" id="grand-total-row">') +
+        purchase,
+    };
+    const result = await run().promise;
+    expect(result.outcomes[0]).toMatchObject({
+      status: "verified", order: {
+        orderTotal: 1225,
+        items: [
+          { lineIndex: 0, asin: "B000000201", itemTotal: 600 },
+          { lineIndex: 1, asin: "B000000201", itemTotal: 620 },
+          { lineIndex: 2, asin: "B000000202", itemTotal: 0 },
+        ],
+        adjustments: [
+          { adjustmentIndex: 0, type: "shipping", amount: 0 },
+          { adjustmentIndex: 1, type: "marketplace_fee", amount: 6 },
+          { adjustmentIndex: 2, type: "promotion", amount: -1 },
+        ],
+      },
+    });
+  });
+
+  test("offsetting unit errors cannot pass independent line-total proof", async () => {
+    const summary = '<div id="od-subtotals"><div class="a-row">Grand Total ₹30</div></div>';
+    const purchase = [["B000000211", "₹11", "₹10"], ["B000000212", "₹19", "₹20"]]
+      .map(([asin, unit, total]) => '<div class="a-fixed-left-grid"><div data-component="itemTitle">' +
+        '<a href="/dp/' + asin + '">Invented item</a></div><div data-component="unitPrice">' + unit +
+        '</div><div data-component="lineTotal">' + total + '</div></div>').join("");
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹30") + end } :
+      { html: summary + '<div data-component="purchasedItems">' + purchase + '</div>' };
+    const testRun = run();
+    expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
+    expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
+      retail: expect.objectContaining({ reason: "RETAIL_LINE_TOTAL_CONFLICT", rowIndex: 0,
+        expectedValue: 1100, actual: [{ excerpt: "₹10", value: 1000 }] }),
+    }));
+  });
+
+  test.each([
+    ["unsafe final route", "ROUTE_UNSAFE"],
+    ["same-order document replacement", "SYSTEMIC_FAILURE"],
+    ["closed page", "SYSTEMIC_FAILURE"],
+    ["crash", "SYSTEMIC_FAILURE"],
+    ["failed main request", "SYSTEMIC_FAILURE"],
+    ["rate limited", "SYSTEMIC_FAILURE"],
+    ["auth challenge route", "AUTHENTICATION_REQUIRED"],
+    ["auth controls on same route", "AUTHENTICATION_REQUIRED"],
+    ["auth controls during final health proof", "AUTHENTICATION_REQUIRED"],
+    ["late conflicting order identity", "ROUTE_UNSAFE"],
+    ["late loss of authoritative total", "SYSTEMIC_FAILURE"],
+    ["unexpected proof exception", "SYSTEMIC_FAILURE"],
+  ])("vetoes pending on %s", async (fault, reason) => {
+    let faultActive = false;
+    respond = url => {
+      if (isList(url)) return { html: card(1) + end };
+      if (faultActive && fault === "failed main request") return { abort: true };
+      if (faultActive && fault === "rate limited") return { status: 429 };
+      return pendingDetail(url);
+    };
+    const page = await context.newPage();
+    const original = page.evaluate.bind(page);
+    jest.spyOn(page, "evaluate").mockImplementation(async (fn, argument) => {
+      const finalHealth = !!argument && typeof argument === "object" && "authSelector" in argument;
+      if (finalHealth && fault === "auth controls during final health proof")
+        await original(() => document.body.insertAdjacentHTML("beforeend", '<input id="ap_password">'));
+      const result = await original(fn, argument);
+      const afterHealthProof = ["unsafe final route", "closed page", "same-order document replacement"].includes(fault);
+      const matched = afterHealthProof
+        ? finalHealth
+        : result && typeof result === "object" && "rows" in result;
+      if (!matched) return result;
+      faultActive = true;
+      if (fault === "unsafe final route")
+        await original(() => history.replaceState(null, "", "/unexpected"));
+      if (fault === "closed page") await page.close();
+      if (fault === "crash") {
+        const session = await context.newCDPSession(page);
+        const crashed = page.waitForEvent("crash");
+        void session.send("Page.crash").catch(() => {});
+        await crashed;
+      }
+      if (fault === "same-order document replacement" || fault === "failed main request" || fault === "rate limited")
+        await page.goto(page.url()).catch(() => {});
+      if (fault === "auth challenge route")
+        await original(() => history.replaceState(null, "", "/ap/signin"));
+      if (fault === "auth controls on same route")
+        await original(() => document.body.insertAdjacentHTML("beforeend", '<input id="ap_password">'));
+      if (fault === "late conflicting order identity")
+        await original(() => document.body.insertAdjacentHTML("beforeend", '<div data-order-id="111-0000000-0000033"></div>'));
+      if (fault === "late loss of authoritative total")
+        await original(() => document.querySelector("#od-subtotals")?.remove());
+      if (fault === "unexpected proof exception") throw new Error("Synthetic late browser exception");
+      return result;
+    });
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason });
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(testRun.reportPending).not.toHaveBeenCalled();
+    expect(testRun.fatalReports).toHaveLength(1);
+    expect(testRun.fatalReports[0].fatal?.exceptions[0]).toBeDefined();
+    if (fault === "late loss of authoritative total")
+      expect(testRun.fatalReports[0]).toMatchObject({ retail: { actual: [{ excerpt: "1-2" }] } });
+  }, 20000);
+
+  test("a fatal order after a pending order vetoes the entire batch", async () => {
+    respond = url => isList(url) ? { html: card(1) + card(2) + end } :
+      url.searchParams.get("orderID") === id(1) ? pendingDetail(url) : { status: 429 };
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(testRun.reportPending).toHaveBeenCalledTimes(1);
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(testRun.fatalReports[0].order?.orderId).toBe(id(2));
+    expect(testRun.fatalReports[0].retail).toBeUndefined();
+  });
+
+  test("invalid adjustment evidence is fatal before the retail pending decision", async () => {
+    respond = url => isList(url) ? { html: card(1) + end } : {
+      html: pendingDetail(url).html!.replace("Marketplace Fee:</div><div>₹5.00", "Marketplace Fee:</div><div>$5.00"),
+    };
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(testRun.reportPending).not.toHaveBeenCalled();
+    expect(testRun.fatalReports[0].failure).toMatchObject({
+      stage: "adjustments", reason: "ADJUSTMENT_AMOUNT_INVALID",
+    });
+  });
 });

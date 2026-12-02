@@ -2,10 +2,12 @@ import { z } from "zod/v4";
 import { ResilientExportError } from "./resilient-proof";
 
 export const MAX_RETAIL_ROWS = 100;
+export const MAX_RETAIL_REPRESENTATIONS = 8;
+export const MAX_RETAIL_TEXT = 200;
 
-const domReasons = z.enum([
+const scopeReasons = z.enum([
   "RETAIL_CONTAINERS_MISSING",
-  "RETAIL_CONTAINER_LIMIT",
+  "RETAIL_SCOPE_LIMIT",
   "RETAIL_CONTAINER_NOT_CURRENT",
   "RETAIL_CONTAINER_NESTED",
   "RETAIL_ROW_SCOPES_OVERLAP",
@@ -14,63 +16,108 @@ const domReasons = z.enum([
   "RETAIL_TITLE_COUNT",
   "RETAIL_TITLE_NOT_CURRENT",
   "RETAIL_TITLE_EMPTY",
-  "RETAIL_PRICE_COUNT",
-  "RETAIL_PRICE_NOT_CURRENT",
-  "RETAIL_PRICE_STRUCK_DESCENDANT",
-  "RETAIL_PRICE_PAIR_STRUCTURE",
-  "RETAIL_PRICE_PAIR_NOT_CURRENT",
-  "RETAIL_PRICE_EVIDENCE_MISSING",
-  "RETAIL_QUANTITY_COUNT",
-  "RETAIL_QUANTITY_NOT_CURRENT",
-  "RETAIL_QUANTITY_FORMAT",
-]);
-const comparisonReasons = z.enum([
-  "RETAIL_PROOF_MISSING",
-  "RETAIL_ITEMS_EMPTY",
-  "RETAIL_ITEM_COUNT_MISMATCH",
-  "RETAIL_ROW_INVALID",
   "RETAIL_PRODUCT_URL_UNSAFE",
   "RETAIL_PRODUCT_PATH_INVALID",
-  "RETAIL_ASIN_MISMATCH",
-  "RETAIL_NAME_MISMATCH",
-  "RETAIL_QUANTITY_UNSAFE",
-  "RETAIL_QUANTITY_MISMATCH",
-  "RETAIL_PRICE_MISMATCH",
+  "RETAIL_PRODUCT_IDENTITY_CONFLICT",
+]);
+const fieldReasons = z.enum([
+  "RETAIL_QUANTITY_FORMAT",
+  "RETAIL_QUANTITY_CONFLICT",
+  "RETAIL_PRICE_EVIDENCE_MISSING",
+  "RETAIL_PRICE_FORMAT",
+  "RETAIL_PRICE_CONFLICT",
+  "RETAIL_PRICE_ROLE",
+  "RETAIL_LINE_TOTAL_CONFLICT",
+  "RETAIL_LINE_TOTAL_UNSAFE",
 ]);
 
-export type RetailDomReason = z.infer<typeof domReasons>;
-export type RetailComparisonReason = z.infer<typeof comparisonReasons>;
+export type RetailScopeReason = z.infer<typeof scopeReasons>;
+export type RetailFieldReason = z.infer<typeof fieldReasons>;
+
+// A full representation must consist of field vocabulary before any prefix is
+// retained. Unknown prose, URLs, contact details and payment-like numbers fail
+// the allowlist. Parsed numbers from accepted grammar have separate fields.
+const excerptLimit = 64;
+function safeExcerpt(value: string): boolean {
+  return (
+    /^(?:(?:qty|quantity|units?|pack|of|unit price|per unit|(?:line|item) total|INR|USD|EUR|GBP|AUD|CAD)\b|[\d\s₹$€£.,:=+–-])+$/i.test(
+      value,
+    ) &&
+    !/\d{10,}|(?:\d[ .-]?){13,}/.test(value) &&
+    !/(?:\d[ .-]?){3,}[ .-]-?(?:\d[ .-]?){3,}/.test(value)
+  );
+}
+
+const representationSchema = z.strictObject({
+  excerpt: z.string().max(excerptLimit).refine(safeExcerpt).optional(),
+  value: z.int().nonnegative().optional(),
+  omitted: z.literal(true).optional(),
+  truncated: z.literal(true).optional(),
+});
+
+export function retailRepresentation(
+  value: string,
+  parsed: number | undefined,
+): z.infer<typeof representationSchema> {
+  if (!safeExcerpt(value)) return { omitted: true };
+  const excerpt = value.slice(0, excerptLimit).trimEnd();
+  const usable = safeExcerpt(excerpt);
+  return {
+    excerpt: usable ? excerpt : undefined,
+    value: parsed,
+    omitted: usable ? undefined : true,
+    truncated: value.length > excerptLimit ? true : undefined,
+  };
+}
 
 const count = z.int().min(0).max(MAX_RETAIL_ROWS).optional();
-const rowFields = {
+const context = {
   rowIndex: z
     .int()
     .min(0)
     .max(MAX_RETAIL_ROWS - 1)
     .optional(),
   rowCount: count,
-  itemCount: count,
+  containerCount: count,
+  matchCount: count,
 };
 
 export const resilientRetailDiagnosticSchema = z.discriminatedUnion("stage", [
   z.strictObject({
-    stage: z.literal("retail-dom"),
-    reason: domReasons,
-    ...rowFields,
-    containerCount: count,
-    matchCount: count,
+    stage: z.literal("retail-scope"),
+    reason: scopeReasons,
+    ...context,
+    expectedCount: count,
+    expectedAsin: z
+      .string()
+      .regex(/^[A-Z0-9]{10}$/)
+      .optional(),
+    actualAsin: z
+      .string()
+      .regex(/^[A-Z0-9]{10}$/)
+      .optional(),
   }),
   z.strictObject({
-    stage: z.literal("retail-comparison"),
-    reason: comparisonReasons,
-    ...rowFields,
+    stage: z.literal("retail-field"),
+    reason: fieldReasons,
+    ...context,
+    asin: z.string().regex(/^[A-Z0-9]{10}$/),
+    field: z.enum(["quantity", "unit-price", "line-total"]),
+    expected: z.enum([
+      "positive-integer",
+      "current-inr-unit-price",
+      "current-inr-line-total",
+    ]),
+    expectedValue: z.int().nonnegative().optional(),
+    actual: z.array(representationSchema).max(MAX_RETAIL_REPRESENTATIONS),
+    blockedCount: count,
+    omitted: z.literal(true).optional(),
   }),
 ]);
 export type ResilientRetailDiagnostic = z.infer<
   typeof resilientRetailDiagnosticSchema
 >;
 
-// Keep owner-local metadata off the error that the CLI and callers receive.
 const retailDiagnostics = new WeakMap<
   ResilientExportError,
   ResilientRetailDiagnostic

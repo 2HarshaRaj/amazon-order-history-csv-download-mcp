@@ -132,6 +132,19 @@ Capture fatal causes, source stacks and bounded order/navigation evidence in the
 protected owner-local reporter before browser cleanup and public CLI conversion.
 Use typed or sanitized facts and keep secrets, raw DOM and raw responses out of reports.
 
+For resilient conventional retail, use one bounded snapshot of owned rows to
+emit quantity, current INR unit price and line total. Preserve row order and
+every credible row, including repeated ASINs and explicit zero. Only the
+recognized purchased-items layout supports the omitted badge convention.
+Unverified owned quantity or price can yield `RETAIL_ITEM_FACTS_UNVERIFIED` only
+after complete discovery and authoritative detail identity, total and final
+navigation and health checks. Save protected pending evidence before advancing
+the per-order trace. Later systemic failure vetoes batch publication.
+Keep strict and Amazon Now extraction separate from this retail change.
+Before live use, a reviewed PAL companion release must support the expanded
+v3 reason enum and pin the reviewed producer tree. Rollback must account for
+persisted reasons. See the README for compatibility and rollback.
+
 Use invented offline fixtures, not saved account HTML, for regression tests.
 Itinerary text, passenger/ticket/payment data and actual order identities must
 never reach source, Issues, PRs or shared logs. Authorized owner-local inspection
