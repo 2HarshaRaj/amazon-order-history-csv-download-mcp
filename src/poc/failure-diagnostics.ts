@@ -18,6 +18,7 @@ import { promisify } from "util";
 import { version as playwrightVersion } from "playwright/package.json";
 import { z } from "zod/v4";
 import { resilientRetailDiagnosticSchema } from "./resilient-retail-diagnostics";
+import { discoveryDiagnosticSchema } from "./resilient-discovery-diagnostics";
 
 export const DIAGNOSTIC_DIRECTORY = join(
   homedir(),
@@ -1024,6 +1025,17 @@ export async function writeResilientRetailDiagnostic(
     throw new Error("Diagnostic report failed safety validation.");
   const serialized = `${JSON.stringify(parsed.data, null, 2)}\n`;
   await persistFailureReport(serialized, directory, now);
+}
+
+export async function writeDiscoveryDiagnostic(
+  diagnostic: unknown,
+  directory = DIAGNOSTIC_DIRECTORY,
+  now = Date.now(),
+): Promise<void> {
+  const parsed = discoveryDiagnosticSchema.safeParse(diagnostic);
+  if (!parsed.success)
+    throw new Error("Diagnostic report failed safety validation.");
+  await persistFailureReport(`${JSON.stringify(parsed.data, null, 2)}\n`, directory, now);
 }
 
 async function persistFailureReport(

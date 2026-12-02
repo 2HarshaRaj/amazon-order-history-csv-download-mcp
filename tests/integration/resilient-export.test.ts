@@ -3,13 +3,17 @@ import { access, readFile, readdir, rm } from "fs/promises";
 import { makeTestDirectory } from "../helpers/temp-directory";
 import {
   FailureDiagnostics,
+  writeDiscoveryDiagnostic,
   writeResilientRetailDiagnostic,
 } from "../../src/poc/failure-diagnostics";
 import { join } from "path";
 import { Browser, BrowserContext, chromium } from "playwright";
 import {
   runResilientExport,
+  runExport,
+  createExportDocument,
   type ResilientCliOptions,
+  type JsonExport,
 } from "../../src/poc/export-json";
 import { FLIGHT_SERVICE_ASIN } from "../../src/poc/flight-booking";
 import {
@@ -21,21 +25,15 @@ import { ALEXA_UPGRADE } from "../../src/poc/digital-upgrade";
 import * as discovery from "../../src/poc/resilient-discovery";
 import * as discoveryProof from "../../src/poc/resilient-proof";
 import type { ResilientRetailDiagnostic } from "../../src/poc/resilient-retail-diagnostics";
+import type { DiscoveryDiagnostic } from "../../src/poc/resilient-discovery-diagnostics";
 import {
   closeBrowser,
   closeResilientBrowser,
   extractResilientOrder,
+  extractOrderItems,
+  listOrders,
   listOrdersWithCoverage,
 } from "../../src/poc/hardened-index-v3";
-
-jest.mock("../../src/poc/credit-card-bill-widget-fingerprint", () => {
-  const { syntheticBillWidgetFingerprint } = jest.requireActual<
-    typeof import("../helpers/credit-card-bill-widget")
-  >("../helpers/credit-card-bill-widget");
-  return {
-    CREDIT_CARD_BILL_WIDGET_FINGERPRINT: syntheticBillWidgetFingerprint,
-  };
-});
 
 const executablePath = [chromium.executablePath(), "/usr/bin/chromium"].find(
   existsSync,
@@ -191,6 +189,7 @@ testBrowser("resilient producer with offline Chromium", () => {
   const run = (
     override: Partial<ResilientCliOptions> = {},
     report = jest.fn(async (_diagnostic: ResilientRetailDiagnostic) => {}),
+    reportDiscovery = jest.fn(async (_diagnostic: DiscoveryDiagnostic) => {}),
   ) => {
     const write = jest.fn(async () => {});
     const close = jest.fn(closeResilientBrowser);
@@ -198,6 +197,7 @@ testBrowser("resilient producer with offline Chromium", () => {
       write,
       close,
       report,
+      reportDiscovery,
       promise: runResilientExport(
         { ...options, ...override },
         {
@@ -206,6 +206,7 @@ testBrowser("resilient producer with offline Chromium", () => {
           close,
           write,
           report,
+          reportDiscovery,
         },
       ),
     };
@@ -217,6 +218,102 @@ testBrowser("resilient producer with offline Chromium", () => {
       "408-0000000-0000015",
       url.searchParams.get("orderID") ?? id(1),
     ),
+  });
+
+  test.each(["strict", "resilient"])("reconciles the accessibility price pair through the real %s reader", async (mode) => {
+    respond = (url) => isList(url) ? { html: card(1) + end } : {
+      html: conventional(url).html!
+        .replace('<meta charset="utf-8">', '<meta charset="utf-8"><style>.a-offscreen{position:absolute;opacity:0}</style>')
+        .replace('<span class="a-offscreen">₹1,220.00</span>',
+          '<span class="a-price a-text-price"><span class="a-offscreen">₹1,220.00</span>' +
+          '<span aria-hidden="true">₹1,220.00</span></span>'),
+    };
+    const purchase = {
+      orderTotal: 1225, items: [expect.objectContaining({ unitPrice: 1220, quantity: 1, itemTotal: 1220 })],
+    };
+    if (mode === "strict") {
+      let document: JsonExport | undefined;
+      const write: typeof import("../../src/poc/export-json").validateAndWriteExport =
+        async (_output, request, pages, orders, time, diagnostics) => {
+          document = createExportDocument(request, pages, orders, time, diagnostics);
+          return document;
+        };
+      await runExport(options, () => {}, {
+        list: listOrders, extract: extractOrderItems, write,
+        report: jest.fn(async () => {}), cleanup: jest.fn(async () => {}),
+      });
+      expect(document?.orders).toMatchObject([purchase]);
+    } else {
+      const result = await run().promise;
+      expect(result.outcomes).toMatchObject([{ status: "verified", order: purchase }]);
+    }
+  });
+
+  test.each<[string, string, Partial<DiscoveryDiagnostic>]>([
+    ["count ambiguity", count(1) + count(1) + card(1) + end,
+      { phase: "page-dom", predicate: "FILTER_SELECT_COUNT", matchCount: 2 }],
+    ["declared count ambiguity", count(1) + '<span class="num-orders">2 orders placed in</span>' + card(1) + end,
+      { phase: "page-dom", predicate: "DECLARED_COUNT_INVALID", matchCount: 2 }],
+    ["filter mismatch", count(1).replace("year-2026", "year-2025") + card(1) + end,
+      { phase: "page-dom", predicate: "FILTER_SELECTED_VALUE", selectedFilter: "year-2025" }],
+    ["conflicting identity", card(1).replace('<section class="order-card">', '<section class="order-card" data-order-id="' + id(2) + '">') + end,
+      { phase: "card", predicate: "CARD_DATA_ID_MISMATCH", orderId: id(1), cardIndex: 0 }],
+    ["jumping cursor", card(1) + next(2),
+      { phase: "next", predicate: "NEXT_CURSOR_NONCONSECUTIVE", nextCursor: { kind: "page", value: 2 }, expectedCursor: { kind: "page", value: 1 } }],
+    ["ambiguous cursor", card(1) + next(1, "&amp;startIndex=10"),
+      { phase: "next", predicate: "NEXT_CURSOR_INVALID", cursorRejection: "CURSOR_MULTIPLE", nextCursor: null }],
+    ["contradictory terminal control", card(1) + end.replace("Next", '<a href="?timeFilter=year-2026&amp;page=1">Next</a>'),
+      { phase: "page-dom", predicate: "NEXT_DISABLED_CONTRADICTION", disabledNext: true, matchCount: 1 }],
+    ["terminal count mismatch", count(2) + card(1) + end,
+      { phase: "terminal", predicate: "TERMINAL_COUNT_MISMATCH", declaredCount: 2, observedCount: 1, disabledNext: true, nextPresent: false }],
+  ])("retains bounded evidence for %s and never writes an envelope", async (_name, html, diagnostic) => {
+    respond = () => ({ html });
+    const result = run();
+    await expect(result.promise).rejects.toMatchObject({ reason: "DISCOVERY_UNPROVEN", message: "DISCOVERY_UNPROVEN" });
+    expect(result.reportDiscovery).toHaveBeenCalledWith(expect.objectContaining({
+      stage: "discovery", page: 1, filter: "year-2026", ...diagnostic,
+    }));
+    expect(result.write).not.toHaveBeenCalled();
+    expect(requests.some(isDetails)).toBe(false);
+  });
+
+  test("records the first declared count and page cursor when the next page changes it", async () => {
+    respond = (url) => url.searchParams.has("page")
+      ? { html: count(3) + card(2) + end }
+      : { html: count(2) + card(1) + next(1) };
+    const result = run();
+    await expect(result.promise).rejects.toMatchObject({ reason: "DISCOVERY_UNPROVEN" });
+    expect(result.reportDiscovery).toHaveBeenCalledWith(expect.objectContaining({
+      stage: "discovery", phase: "page-count", predicate: "DECLARED_COUNT_CHANGED",
+      page: 2, previousDeclaredCount: 2, declaredCount: 3, observedCount: 2, recordCount: 1,
+      cursor: { kind: "page", value: 1 }, disabledNext: true,
+    }));
+    expect(result.write).not.toHaveBeenCalled();
+  });
+
+  test("persists only structured evidence, and a report failure preserves the fatal disposition", async () => {
+    respond = () => ({ html: count(2) + card(1) + end });
+    const directory = await makeTestDirectory("discovery-44-");
+    const reports = join(directory, "failure-reports");
+    const reporter = jest.fn(async (diagnostic: DiscoveryDiagnostic) => {
+      await writeDiscoveryDiagnostic(diagnostic, reports);
+      await expect(writeDiscoveryDiagnostic({ ...diagnostic, rawHtml: "invented private field" }, reports))
+        .rejects.toThrow("Diagnostic report failed safety validation.");
+      throw new Error("Simulated report failure");
+    });
+    try {
+      const result = run({}, undefined, reporter);
+      await expect(result.promise).rejects.toMatchObject({ reason: "DISCOVERY_UNPROVEN" });
+      expect(reporter).toHaveBeenCalledTimes(1);
+      const files = await readdir(reports);
+      expect(files).toHaveLength(1);
+      expect(JSON.parse(await readFile(join(reports, files[0]), "utf8"))).toMatchObject({
+        stage: "discovery", predicate: "TERMINAL_COUNT_MISMATCH", declaredCount: 2, observedCount: 1,
+      });
+      expect(result.write).not.toHaveBeenCalled();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   test("the default resilient runner does not publish when Chromium shutdown rejects", async () => {
