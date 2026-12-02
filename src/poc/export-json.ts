@@ -10,9 +10,8 @@ import {
   FailureReport,
   safeFailureMessage,
   writeFailureReport,
-  writeDiscoveryDiagnostic,
-  writeResilientRetailDiagnostic,
 } from "./failure-diagnostics";
+import type { FatalPhase } from "./fatal-evidence";
 
 import {
   AuthenticationRequiredError,
@@ -28,11 +27,6 @@ import { validateNowUrl } from "./amazon-now";
 import { NOW_LINE_TOTAL_ONLY } from "./now-line-total";
 import { BATCH_ID, isBoundOutput, RESILIENT_KIND, RESILIENT_VERSION, resultCounts, type ResilientOutcome, type ResilientResult, validateResilientResult, validateVerifiedOrder, writeResilientResult } from "./resilient-contract";
 import { currentAmazonDate, ResilientExportError, UnresolvedOrderError } from "./resilient-proof";
-import { getDiscoveryDiagnostic, type DiscoveryDiagnostic } from "./resilient-discovery-diagnostics";
-import {
-  getResilientRetailDiagnostic,
-  type ResilientRetailDiagnostic,
-} from "./resilient-retail-diagnostics";
 
 const MAX_ORDERS = 50;
 const DEFAULT_MAX_ORDERS = 20;
@@ -474,6 +468,7 @@ export async function runExport(
   },
 ): Promise<void> {
   const diagnostics = new FailureDiagnostics();
+  let phase: FatalPhase = "discovery";
   try {
     log("Starting bounded Amazon.in export in the visible Chromium window.");
     diagnostics.at("list", "LIST_NAVIGATION_FAILED");
@@ -489,6 +484,7 @@ export async function runExport(
     );
     const combined: Array<{ summary: ListedOrder; detail: ExtractedItems }> =
       [];
+    phase = "order";
     for (const [orderIndex, summary] of listed.orders.entries()) {
       diagnostics.select(summary, orderIndex);
       diagnostics.at("detail", "DETAIL_NAVIGATION_FAILED");
@@ -502,6 +498,7 @@ export async function runExport(
       combined.push({ summary, detail });
     }
     diagnostics.at("validation", "ORDER_FACTS_INVALID");
+    phase = "contract";
     const document = await dependencies.write(
       options.output,
       options,
@@ -520,18 +517,16 @@ export async function runExport(
       /* Reporting must not fail a successful export. */
     }
   } catch (error) {
-    const report = diagnostics.report(
-      error,
-      error instanceof AuthenticationRequiredError,
-    );
+    let report: FailureReport | undefined;
     let saved = false;
     try {
+      report = await diagnostics.fatalReport(error, phase, error instanceof AuthenticationRequiredError);
       await (dependencies.report ?? writeFailureReport)(report);
       saved = true;
     } catch {
       /* A report must never replace the original failure. */
     }
-    log(safeFailureMessage(report));
+    if (report) log(safeFailureMessage(report));
     log(
       saved
         ? "Owner-local failure report saved."
@@ -581,8 +576,23 @@ interface ResilientDependencies {
   extract: typeof extractResilientOrder;
   close: typeof closeBrowser;
   write: typeof writeResilientResult;
-  report?: (diagnostic: ResilientRetailDiagnostic) => Promise<void>;
-  reportDiscovery?: (diagnostic: DiscoveryDiagnostic) => Promise<void>;
+  reportFatal?: (report: FailureReport) => Promise<void>;
+}
+
+async function retainFatalReport(
+  diagnostics: FailureDiagnostics,
+  error: unknown,
+  phase: FatalPhase,
+  write: (report: FailureReport) => Promise<void>,
+  log: (message: string) => void,
+  authentication = false,
+): Promise<void> {
+  try {
+    await write(await diagnostics.fatalReport(error, phase, authentication));
+  } catch {
+    // The consumer recognizes only lines beginning with AMAZON_RESILIENT_ as protocol markers.
+    log("Owner-local failure report unavailable; check local permissions and storage (README).");
+  }
 }
 
 /** No consumable file exists until discovery, every terminal outcome, contract
@@ -591,23 +601,26 @@ export async function runResilientExport(
   options: ResilientCliOptions,
   dependencies: ResilientDependencies = {
     discover: listOrdersWithCoverage, extract: extractResilientOrder,
-    close: closeResilientBrowser, write: writeResilientResult,
+    close: closeResilientBrowser, write: writeResilientResult, reportFatal: writeFailureReport,
   },
+  log: (message: string) => void = console.error,
 ): Promise<ResilientResult> {
-  let closing = false;
-  let phase: "discovery" | "order" | "result" | "output" = "discovery";
+  const trace = new FailureDiagnostics();
+  let phase: FatalPhase = "discovery";
   try {
     const discoveryDate = currentAmazonDate();
     const { orders, exclusions, coverage } = await dependencies.discover(
-      options.startDate, options.endDate, options.maxOrders, new FailureDiagnostics(), discoveryDate,
+      options.startDate, options.endDate, options.maxOrders, trace, discoveryDate,
     );
+    trace.listed(orders, coverage.pagesScanned);
     phase = "order";
     const selected = orders.map(({ orderId, orderDate }) => ({ orderId, orderDate }));
     const outcomes: ResilientOutcome[] = [];
     for (const [index, summary] of orders.entries()) {
       const identity = selected[index];
-      const trace = new FailureDiagnostics();
       trace.select(summary, index);
+      trace.clearNavigation();
+      trace.at("detail", "DETAIL_NAVIGATION_FAILED");
       let detail: ExtractedItems;
       try {
         detail = await dependencies.extract(summary, trace);
@@ -628,10 +641,14 @@ export async function runResilientExport(
         outcomes.push({ ...identity, status: "unresolved", scope: "order", reason: "TOTAL_MISMATCH" });
         continue;
       }
+      trace.at("validation", "RESULT_INVALID");
       outcomes.push({ ...identity, status: "verified",
         order: validateVerifiedOrder(order) });
     }
-    phase = "result";
+    trace.listCandidate();
+    trace.clearNavigation();
+    phase = "contract";
+    trace.at("validation", "RESULT_INVALID");
     const counts = resultCounts(outcomes, exclusions);
     const result = validateResilientResult({
       kind: RESILIENT_KIND, schemaVersion: RESILIENT_VERSION, batchId: options.batchId,
@@ -639,15 +656,19 @@ export async function runResilientExport(
       window: { startDate: options.startDate, endDate: options.endDate },
       coverage, selected, exclusions, outcomes, counts,
     }, { ...options, discoveryDate });
-    closing = true;
+    phase = "shutdown";
+    trace.at("shutdown", "BROWSER_CLOSE_FAILED");
     await dependencies.close();
     phase = "output";
+    trace.at("output", "OUTPUT_WRITE_FAILED");
     await dependencies.write(options.output, result);
     return result;
   } catch (error) {
     const authentication = error instanceof AuthenticationRequiredError ||
       error instanceof ResilientExportError && error.reason === "AUTHENTICATION_REQUIRED";
-    if (!closing && !authentication) {
+    if (dependencies.reportFatal)
+      await retainFatalReport(trace, error, phase, dependencies.reportFatal, log, authentication);
+    if (phase !== "shutdown" && phase !== "output" && !authentication) {
       try {
         await dependencies.close();
       } catch {
@@ -656,42 +677,27 @@ export async function runResilientExport(
     }
     if (authentication) throw new ResilientExportError("AUTHENTICATION_REQUIRED");
     if (phase === "output") throw new ResilientExportError("OUTPUT_FAILED");
-    const discoveryDiagnostic = phase === "discovery" ? getDiscoveryDiagnostic(error) : undefined;
-    if (discoveryDiagnostic) {
-      try {
-        await (dependencies.reportDiscovery ?? writeDiscoveryDiagnostic)(discoveryDiagnostic);
-      } catch {
-        /* Reporting must never replace the original fatal failure. */
-      }
-    }
-    if (error instanceof ResilientExportError) {
-      const diagnostic =
-        phase === "order" ? getResilientRetailDiagnostic(error) : undefined;
-      if (diagnostic) {
-        try {
-          await (dependencies.report ?? writeResilientRetailDiagnostic)(diagnostic);
-        } catch {
-          /* Reporting must never replace the original fatal failure. */
-        }
-      }
-      throw error;
-    }
+    if (error instanceof ResilientExportError) throw error;
     if (error instanceof DiagnosticError) {
       if (error.reason === "DETAIL_ORDER_MISMATCH")
         throw new ResilientExportError("ROUTE_UNSAFE");
       if (phase === "discovery" && error.stage === "list" && error.category === "validation")
         throw new ResilientExportError("DISCOVERY_UNPROVEN");
     }
-    throw new ResilientExportError(phase === "result" && !closing ? "RESULT_INVALID" : "SYSTEMIC_FAILURE");
+    throw new ResilientExportError(phase === "contract" ? "RESULT_INVALID" : "SYSTEMIC_FAILURE");
   }
 }
 
 async function main(): Promise<void> {
+  process.setSourceMapsEnabled(true);
   const args = process.argv.slice(2);
   let options: CliOptions | ResilientCliOptions;
   try {
     options = parseCliOptions(args);
   } catch (error) {
+    const trace = new FailureDiagnostics();
+    trace.at("validation", "ARGUMENT_INVALID");
+    await retainFatalReport(trace, error, "arguments", writeFailureReport, console.error);
     if (args.includes("--mode") || args.includes("--batch-id")) {
       console.error("AMAZON_RESILIENT_FATAL ARGUMENT_INVALID");
       process.exitCode = 1;
@@ -733,4 +739,12 @@ async function main(): Promise<void> {
   }
 }
 
-if (require.main === module) void main();
+if (require.main === module) void main().catch(async (error: unknown) => {
+  process.exitCode = 1;
+  const trace = new FailureDiagnostics();
+  trace.at("validation", "RESULT_INVALID");
+  await retainFatalReport(trace, error, "contract", writeFailureReport, console.error);
+  if (process.argv.includes("--mode") || process.argv.includes("--batch-id"))
+    console.error("AMAZON_RESILIENT_FATAL SYSTEMIC_FAILURE");
+  else console.error("Amazon export failed. See owner-local failure reports (README).");
+});

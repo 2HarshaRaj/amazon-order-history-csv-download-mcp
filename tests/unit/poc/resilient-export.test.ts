@@ -12,6 +12,8 @@ import { NOW_LINE_TOTAL_ONLY } from "../../../src/poc/now-line-total";
 import {
   DiagnosticError,
   type FailureDiagnostics,
+  type FailureReport,
+  writeFailureReport,
 } from "../../../src/poc/failure-diagnostics";
 import {
   validateResilientResult,
@@ -165,7 +167,7 @@ describe("resilient CLI arguments", () => {
   });
 });
 
-test("verified and unresolved outcomes have isolated traces and bind every selected identity", async () => {
+test("verified and unresolved outcomes bind every selected identity and reuse the run trace", async () => {
   const d = scenario();
   const traces: FailureDiagnostics[] = [];
   d.extract.mockImplementation(async (summary, trace) => {
@@ -193,7 +195,7 @@ test("verified and unresolved outcomes have isolated traces and bind every selec
     ],
     counts: { selected: 3, verified: 2, unresolved: 1, excluded: 0, creditCardBillPayment: 0 },
   });
-  expect(new Set(traces).size).toBe(3);
+  expect(new Set(traces).size).toBe(1);
   expect(result).not.toHaveProperty("orders");
   expect(d.close.mock.invocationCallOrder[0]).toBeLessThan(
     d.write.mock.invocationCallOrder[0],
@@ -261,13 +263,13 @@ test.each([
     d.extract
       .mockResolvedValueOnce(detail(orderId(1)))
       .mockRejectedValueOnce(error);
-    await expect(runResilientExport(options, { ...d, report })).rejects.toMatchObject({
+    await expect(runResilientExport(options, { ...d, reportFatal: report })).rejects.toMatchObject({
       reason,
     });
     expect(d.extract).toHaveBeenCalledTimes(2);
     expect(d.close).toHaveBeenCalledTimes(closes ? 1 : 0);
     expect(d.write).not.toHaveBeenCalled();
-    expect(report).not.toHaveBeenCalled();
+    expect(report).toHaveBeenCalledTimes(1);
   },
 );
 
@@ -284,12 +286,123 @@ test("failed diagnostic reporting and cleanup preserve the original retail fatal
   const report = jest.fn().mockRejectedValue(new Error("Synthetic writer failure"));
   d.extract.mockRejectedValueOnce(fatal);
   d.close.mockRejectedValueOnce(new Error("Synthetic cleanup failure"));
-  await expect(runResilientExport(options, { ...d, report })).rejects.toBe(fatal);
+  const log = jest.fn();
+  await expect(runResilientExport(options, { ...d, reportFatal: report }, log)).rejects.toBe(fatal);
   expect(d.close).toHaveBeenCalledTimes(1);
   expect(report).toHaveBeenCalledTimes(1);
-  expect(report).toHaveBeenCalledWith(diagnostic);
+  expect(report).toHaveBeenCalledWith(expect.objectContaining({ retail: diagnostic }));
+  expect(log).toHaveBeenCalledWith(expect.stringContaining("Owner-local failure report unavailable"));
   expect(d.extract).toHaveBeenCalledTimes(1);
   expect(d.write).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["startup", "discovery", "BROWSER_OPEN_FAILED", "SYSTEMIC_FAILURE"],
+  ["auth", "discovery", "AUTHENTICATION_REQUIRED", "AUTHENTICATION_REQUIRED"],
+  ["list", "discovery", "LIST_FACTS_MISSING", "DISCOVERY_UNPROVEN"],
+  ["detail", "order", "DETAIL_TOTAL_READ_FAILED", "SYSTEMIC_FAILURE"],
+  ["reconciliation", "order", "TOTAL_MISMATCH", "SYSTEMIC_FAILURE"],
+  ["contract", "contract", "RESULT_INVALID", "RESULT_INVALID"],
+  ["shutdown", "shutdown", "BROWSER_CLOSE_FAILED", "SYSTEMIC_FAILURE"],
+  ["output", "output", "OUTPUT_WRITE_FAILED", "OUTPUT_FAILED"],
+] as const)("retains the first fatal %s evidence", async (failure, phase, checkpoint, reason) => {
+  const d = scenario();
+  const log = jest.fn();
+  const reportFatal = jest.fn(async (_report: FailureReport) => {});
+  const original = new Error("Invented original failure");
+  if (failure === "startup" || failure === "auth" || failure === "list") {
+    d.discover.mockImplementation(async (_start, _end, _max, trace) => {
+      if (failure === "auth") {
+        trace.at("browser", "AUTHENTICATION_REQUIRED");
+        throw new AuthenticationRequiredError();
+      }
+      if (failure === "startup") {
+        trace.at("browser", "BROWSER_OPEN_FAILED");
+        throw original;
+      }
+      trace.at("list", "LIST_FACTS_MISSING");
+      throw new DiagnosticError("list", "LIST_FACTS_MISSING", original.message, "validation", { cause: original });
+    });
+  }
+  if (failure === "detail" || failure === "reconciliation") {
+    d.extract.mockImplementation(async (_order, trace) => {
+      if (failure === "reconciliation") {
+        trace.reconcile(500, 50, 600);
+        throw original;
+      }
+      trace.at("detail", "DETAIL_TOTAL_READ_FAILED");
+      trace.grandTotal({ summaryCount: 0, expectedSummaryCount: 1, expectedCurrency: "INR" });
+      throw new DiagnosticError("detail", "DETAIL_TOTAL_MISSING", original.message, "validation", { cause: original });
+    });
+  }
+  if (failure === "contract") {
+    const discover = d.discover.getMockImplementation();
+    d.discover.mockImplementation(async (...args) => {
+      const result = await discover?.(...args);
+      if (!result) throw new Error("Synthetic coverage missing");
+      return { ...result, coverage: { ...result.coverage, observedCount: 99 } };
+    });
+  }
+  if (failure === "shutdown") d.close.mockRejectedValueOnce(original);
+  if (failure === "output") d.write.mockRejectedValueOnce(original);
+
+  await expect(runResilientExport(options, { ...d, reportFatal }, log)).rejects.toMatchObject({ reason });
+  expect(reportFatal).toHaveBeenCalledTimes(1);
+  const report = reportFatal.mock.calls[0][0];
+  expect(report.fatal).toMatchObject({ phase, checkpoint });
+  expect(report.fatal?.exceptions[0]).toMatchObject({
+    name: expect.any(String), message: expect.any(String), stack: expect.stringContaining("at "),
+    source: { file: expect.any(String), line: expect.any(Number), column: expect.any(Number) },
+  });
+  if (failure === "detail") {
+    expect(report.failure.reason).toBe("DETAIL_TOTAL_MISSING");
+    expect(report.order).toMatchObject(summaries[0]);
+    expect(report.fatal?.detailTotal).toMatchObject({ summaryCount: 0, expectedSummaryCount: 1 });
+  }
+  if (failure === "reconciliation") {
+    expect(report.reconciliation).toMatchObject({ actualPaise: 550, expectedPaise: 600 });
+  }
+  if (failure === "auth") expect(d.close).not.toHaveBeenCalled();
+  else if (failure !== "shutdown" && failure !== "output")
+    expect(reportFatal.mock.invocationCallOrder[0]).toBeLessThan(d.close.mock.invocationCallOrder[0]);
+  if (failure !== "output") expect(d.write).not.toHaveBeenCalled();
+  expect(log).not.toHaveBeenCalled();
+});
+
+test("writes bounded exception and cause fields and redacts secrets before persistence", async () => {
+  const d = scenario();
+  const directory = await makeTestDirectory("fatal-evidence-");
+  try {
+    const secret = "invented-fixture-secret";
+    const cause = new Error([
+      "Browser operation failed while reading Grand Total",
+      "URL https://www.amazon.in/your-orders/order-details?sessionToken=" + secret,
+      "Authorization: Bearer " + secret,
+      "Set-Cookie: session=" + secret,
+      'password="' + secret + ' with spaces"',
+      "OTP 123456",
+      "Card number: 4111.1111.1111.1111",
+      "Response body:",
+      "this private arbitrary payload is omitted",
+    ].join("\n"));
+    const wrapper = new Error(("Synthetic explanation ".repeat(300)) + " password=" + secret, { cause });
+    d.extract.mockRejectedValueOnce(wrapper);
+    const log = jest.fn();
+    await expect(runResilientExport(options, {
+      ...d,
+      reportFatal: report => writeFailureReport(report, directory),
+    }, log)).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    const [file] = await readdir(directory);
+    const saved = await readFile(join(directory, file), "utf8");
+    const report = JSON.parse(saved) as FailureReport;
+    expect(report.fatal?.exceptions).toHaveLength(2);
+    expect(report.fatal?.exceptions[0].message).toMatch(/\[truncated\]$/);
+    expect(report.fatal?.exceptions[1].message).toContain("Browser operation failed");
+    expect(saved).not.toMatch(/invented-fixture-secret|private arbitrary payload|123456|4111\.1111/);
+    expect(log).not.toHaveBeenCalled();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("a failed browser close or owner-only write prevents a success disposition", async () => {

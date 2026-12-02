@@ -122,9 +122,15 @@ List-stage exclusions require independent current owning-card identity/date and
 the verified facts for that service. Missing or contradictory candidate
 evidence must fail. Credit-card bill exclusions use owned product and action
 facts, a matching transaction route and absence of additional merchandise.
-Keep exclusions outside merchandise limits and JSON, and account for unique
+Wallet-only exclusions use the owned exact title, public wallet catalogue entry,
+matching order ID and date, with consistency checks on any declared wallet route.
+Payment status and action markup are independent of that proof.
+Keep exclusions outside merchandise limits and merchandise JSON, and account for unique
 exclusions and dates across pagination. Internal
 flight route tokens are memory-only consistency checks, never diagnostic facts.
+Capture fatal causes, source stacks and bounded order/navigation evidence in the
+protected owner-local reporter before browser cleanup and public CLI conversion.
+Use typed or sanitized facts and keep secrets, raw DOM and raw responses out of reports.
 
 Use invented offline fixtures, not saved account HTML, for regression tests.
 Itinerary text, passenger/ticket/payment data and actual order identities must

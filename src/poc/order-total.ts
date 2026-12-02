@@ -1,7 +1,7 @@
 import type { Locator, Page } from "playwright";
 import { z } from "zod/v4";
 import { Money, parseMoney } from "../core/types/money";
-import { DiagnosticError } from "./failure-diagnostics";
+import { DiagnosticError, type FailureDiagnostics } from "./failure-diagnostics";
 
 // Header regions used by modern and legacy order cards. Never search the card
 // body for prices, subtotals, payment balances, or a generic first rupee amount.
@@ -149,7 +149,9 @@ export async function extractDetailOrderTotal(
   page: Page,
   orderId: string,
   allowMissing = false,
+  trace?: FailureDiagnostics,
 ): Promise<Money | undefined> {
+  trace?.grandTotal({ expectedSummaryCount: 1, expectedCurrency: "INR", absenceAllowed: allowMissing });
   let url: URL;
   try {
     orderIdSchema.parse(orderId);
@@ -158,6 +160,13 @@ export async function extractDetailOrderTotal(
       ...url.searchParams.getAll("orderID"),
       ...url.searchParams.getAll("orderId"),
     ];
+    const actual = orderIdSchema.safeParse(ids[0]);
+    const expected = orderIdSchema.safeParse(orderId);
+    trace?.grandTotal({
+      expectedOrderId: expected.data,
+      actualOrderId: actual.data,
+      identityCount: ids.length,
+    });
     if (
       url.protocol !== "https:" ||
       !["www.amazon.in", "amazon.in"].includes(url.hostname) ||
@@ -171,17 +180,21 @@ export async function extractDetailOrderTotal(
       ids.length !== 1 ||
       ids[0] !== orderId
     )
-      throw new Error();
-  } catch {
+      throw new DiagnosticError("detail", "DETAIL_ORDER_MISMATCH", "Order-detail route or order identity differs from the requested order.");
+  } catch (error) {
+    if (error instanceof DiagnosticError) throw error;
     throw new DiagnosticError(
       "detail",
       "DETAIL_ORDER_MISMATCH",
       "Order-detail identity validation failed.",
+      "validation",
+      { cause: error },
     );
   }
   try {
     const summaries = page.locator("#od-subtotals");
     const count = await summaries.count();
+    trace?.grandTotal({ summaryCount: count, actualTotalsPaise: [] });
     if (count > 1)
       throw new DiagnosticError(
         "detail",
@@ -234,6 +247,7 @@ export async function extractDetailOrderTotal(
     }
     const candidates = summary.getByText(GRAND_TOTAL);
     const candidateCount = await candidates.count();
+    trace?.grandTotal({ candidateCount });
     if (candidateCount > MAX_CANDIDATES)
       throw new DiagnosticError(
         "detail",
@@ -296,6 +310,7 @@ export async function extractDetailOrderTotal(
           "Order-detail Grand Total is not a validated INR label/value pair.",
         );
       totals.set(Math.round(total.amount * 100), total);
+      trace?.grandTotal({ actualTotalsPaise: [...totals.keys()].slice(0, 10) });
     }
     if (totals.size > 1)
       throw new DiagnosticError(
@@ -317,6 +332,8 @@ export async function extractDetailOrderTotal(
       "detail",
       "DETAIL_TOTAL_READ_FAILED",
       "Order-detail Grand Total could not be read.",
+      error instanceof Error && error.name === "TimeoutError" ? "timeout" : "operation-failed",
+      { cause: error },
     );
   }
 }

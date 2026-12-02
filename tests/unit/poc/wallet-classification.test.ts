@@ -11,9 +11,7 @@ const id = "111-2222222-4444444",
   pair = "Amazon Pay Wallet\nMoney added";
 describe("wallet classification transport and private exclusion events", () => {
   test.each([
-    "Amazon Pay Wallet",
     "Money added",
-    "Amazon Pay Wallet Add Money",
     "Paid using wallet balance",
     "/dp/B0FUND0001",
     "",
@@ -39,6 +37,7 @@ describe("wallet classification transport and private exclusion events", () => {
           pair,
           id,
           ".order-card",
+          "2026-10-01",
         ),
       ).toBe(
         value === true
@@ -49,7 +48,7 @@ describe("wallet classification transport and private exclusion events", () => {
       );
       expect(evaluate).toHaveBeenCalledWith(
         expect.any(Function),
-        { expected: id, ownerSelector: ".order-card" },
+        expect.objectContaining({ expected: id, ownerSelector: ".order-card", dateText: "1 October 2026" }),
         { timeout: 1500 },
       );
     },
@@ -71,6 +70,7 @@ describe("wallet classification transport and private exclusion events", () => {
           pair,
           id,
           ".order-card",
+          "2026-10-01",
         ),
       ).resolves.toBe("unavailable");
     },
@@ -83,6 +83,7 @@ describe("wallet classification transport and private exclusion events", () => {
         pair + "x".repeat(50000),
         id,
         ".order-card",
+        "2026-10-01",
       ),
     ).toBe("unavailable");
     expect(evaluate).not.toHaveBeenCalled();

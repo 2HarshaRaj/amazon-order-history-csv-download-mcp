@@ -16,11 +16,13 @@ const rejection = discoveryDiagnosticSchema.pick({
 });
 const classification = z.union([z.enum(["none", "verified"]), rejection]);
 
-export function unverifiedCreditCardBill(): DiagnosticError {
+export function unverifiedCreditCardBill(cause?: unknown): DiagnosticError {
   return new DiagnosticError(
     "list",
     "LIST_CREDIT_CARD_BILL_UNVERIFIED",
     "Credit-card bill payment card could not be independently verified.",
+    "validation",
+    { cause },
   );
 }
 
@@ -301,8 +303,8 @@ export async function verifyCreditCardBillPaymentCard(
       },
       { timeout: 3000 },
     )
-    .catch((): never => {
-      throw unverifiedCreditCardBill();
+    .catch((error: unknown): never => {
+      throw unverifiedCreditCardBill(error);
     });
   const parsed = classification.safeParse(result);
   if (!parsed.success) throw unverifiedCreditCardBill();

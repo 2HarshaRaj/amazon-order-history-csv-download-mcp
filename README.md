@@ -513,78 +513,29 @@ Duplicate same-order cards, including across scanned pages, must agree on their
 date, status, and monetary facts (`LIST_DUPLICATE_CONFLICT`); later cards cannot
 silently overwrite earlier observations.
 
-**Verified Amazon Pay Wallet funding cards are excluded before merchandise
-selection (Issue #20).** The owner-confirmed proof is one exact current `h3`
-`Amazon Pay Wallet` and one exact current `span` `Money added`. Their third parent
-must be the same inner `div`, inside the same order card, with distinct `a-row`
-branches. Both fields must be unique; hidden, historical or differently owned
-copies make the evidence uncertain.
+**Verified Amazon Pay Wallet records are excluded before merchandise selection
+(Issue #46).** An owning card must show an exact current product title
+linked to the Amazon.in wallet catalogue entry and a unique matching order ID
+and placed date. A declared wallet transaction link must agree with that
+identity and identify the wallet add-money service. The failed card used the
+same wallet catalogue entry and owning-card identity as the successful cards.
+The proof is independent of action controls and payment outcome. The classifier
+reads the order list only.
 
-The bounded block must contain exactly two agreeing Amazon.in `/dp/` links: one
-single-image link and one title link. These links are permitted wallet-card
-structure, not proof by themselves. Absence of `purchasedItems` alone is also
-insufficient. Purchased-item regions (including hidden copies), payment widgets,
-additional product/image/quantity/price evidence, unsupported block text,
-conflicting identities and cancellation/refund markers prevent classification.
-The current card must have one complete matching order ID; existing date parsing
-and any declared header-total validation remain required. The classifier makes
-no request to wallet/detail pages and adds no wallet financial export.
+Additional product entries or item facts, conflicting identities, and stale
+or ambiguous proof block exclusion. Wallet wording in a product name or payment
+summary cannot establish wallet-only ownership. Merchandise paid from wallet
+balance follows the normal detail and Grand Total checks. A merchandise detail
+failure stops extraction under the existing fatal policy.
 
-Outside-block text accounting ignores only non-rendered `SCRIPT`/`STYLE` source,
-including its contribution to ancestor wrappers. Ordinary hidden content is still
-checked. One completely empty inactive actions scaffold may be accounted for only
-in the verified right-column sibling of the funding block: an empty action list,
-empty collapsed pane, hidden toggle, one inert `javascript:void(0)` anchor and one
-exact `More options` prompt. The complete shape, same-card ownership and absence
-of extra content are required. Widgets outside a verified structure, arbitrary hidden
-text and genuine merchandise remain uncertain. No broad column, class, amount,
-identifier or label-only exemption authorizes funding exclusion.
-
-**Current populated action list (Issue #31).** Two owner-local cards passed the
-existing wallet evidence checks and failed the empty-list predicate because
-their shipment action list contained one visible **Return or replace items**
-entry. This presentation requires the same card's current wallet heading and
-status, its matching wallet image/title pair, one labeled matching header ID
-and date, and exactly one owned **View order details** link in the header
-connections group. Its HTTPS Amazon.in route must be `/pay/transaction-details`,
-with the same order ID, the public routing values `WALLET_ORDER_HISTORY` and
-`wallet_add_money`, and one occurrence of each expected query field.
-
-Inside the existing sibling action column, the current shipment list must own
-one leaf button-link with the exact return label and an HTTPS Amazon.in
-`/spr/returns/cart` URL for the same order. The hidden toggle and empty pane must
-still match the original scaffold. The known same-order invoice popover can
-coexist in the header. Extra actions or merchandise evidence, missing, stale
-or conflicting card facts, and unsupported routes leave the card unverified.
-The classifier verifies the details and return routes directly from the list
-DOM without opening them. Offline regressions use invented fixtures; successful live
-export after the correction remains a separate validation step.
-
-Unknown or ambiguous records retain normal strict selection and extraction.
-Products mentioning Amazon Pay Wallet and genuine purchases paid with wallet
-balance are not excluded by payment wording or product title. A detail failure
-never authorizes a skip. Unsupported layouts can still stop the entire export
-without changing prior JSON; no live compatibility beyond the confirmed pattern
-is claimed by offline fixtures.
-
-Excluded funding records consume no merchandise slots or indexes. Funding-only
-pages continue pagination, and funding dates cannot trigger the merchandise date
-cutoff. The existing 50-order cap and 20-page bound remain. New cards beyond an
-already full merchandise cap retain the existing non-validation behavior; known
-duplicates remain checked across scanned pages. Funding IDs are counted once; conflicting classification, dates or declared header facts
-fail closed, including across pages. No funding identity, amount or type flag is
-added to public JSON. Independent merchandise totals and one-paise reconciliation
-are unchanged.
-
-`LIST_WALLET_FUNDING_EXCLUDED` records the cumulative unique excluded-card count
-across scanned pages, with no merchandise order index or funding facts. Existing
-`LIST_WALLET_LABEL_UNVERIFIED`, `LIST_WALLET_LABEL_AMBIGUOUS` and
-`LIST_WALLET_EVIDENCE_UNAVAILABLE` remain diagnostic-only hints and never authorize
-exclusion; in particular the former assumed combined `Amazon Pay Wallet Add
-Money` field is not classification proof. Observation errors retain safe codes
-without exception messages. No raw labels, DOM snapshots, balances, IDs, amounts,
-paths or URLs are added by wallet events; existing private report handling is
-unchanged.
+`WALLET_FUNDING` describes verified wallet-only non-merchandise records across
+payment outcomes. Strict exports omit these orders from merchandise JSON and
+the merchandise date cutoff. Resilient v3 records the exclusion identity, date
+and reason for in-window coverage. Exclusions consume no merchandise slots or
+indexes. The existing unique ID, date, duplicate and header-total checks still
+apply across pagination. `LIST_WALLET_FUNDING_EXCLUDED` carries the unique count
+in private diagnostics. Unverified and unavailable observations remain selected
+under the normal rules.
 
 ### Verified flight booking exclusions (Issues #26, #29)
 
@@ -758,7 +709,7 @@ repository.
 
 ### Failure diagnostics
 
-Strict export failures automatically create a separate, private JSON
+Fatal JSON export failures automatically create a separate, private JSON
 diagnostic report in `~/.amazon-order-history-poc/failure-reports/` (on Windows:
 `$HOME\.amazon-order-history-poc\failure-reports`). No debug flag is required.
 This directory is outside Git repositories and separate from the exported JSON.
@@ -845,11 +796,14 @@ payment pages are visited and no payment categories are collected.
 
 **Treat these reports as private purchase records.** Inspect them only on the
 owner's machine; do not paste or attach the full report to chat, GitHub, CI,
-notifications, shared folders, or cloud-synced storage. Reports exclude raw
-HTML/screenshots, raw exception messages/stacks, URLs, credentials, OTPs,
-cookies, card/UPI identifiers, recipients and contact/address fields. Only
-allowlisted facts are retained; suspicious product text and unrecognized
-adjustment labels are omitted. To open the latest report locally on Windows:
+notifications, shared folders, or cloud-synced storage. Reports omit HTML, screenshots, wholesale responses,
+credentials, tokens, cookies, passwords, OTPs and payment secrets.
+The protected report retains bounded exception names, messages and stacks
+after redaction. Source frames include function, file, line and column where
+available. The compiled CLI resolves source maps to the TypeScript sources.
+Reports can contain real order facts, product titles, local paths, and validated
+money. Keep reports on the owner's machine.
+To open the latest report locally on Windows:
 
 ```powershell
 $diagnosticDir = Join-Path $HOME '.amazon-order-history-poc\failure-reports'
@@ -969,63 +923,29 @@ or the same line with `partial`. A fatal exit emits
 message for authentication. These lines contain counts and fixed codes.
 Treat missing, conflicting, or unknown exit/status evidence as fatal.
 
-#### Owner-local retail failure diagnostics (Issue #38)
+#### Owner-local fatal diagnostics
 
-A fatal conventional retail item-proof rejection can leave a minimal report
-in the protected `~/.amazon-order-history-poc/failure-reports/` directory.
-Open it locally with the Windows instructions under
-[failure diagnostics](#failure-diagnostics). Look for a recent `failure-*.json`
-with top-level `stage` and `reason`. These reports share the existing private
-permissions, atomic write and retention policy.
+A resilient fatal produces one report in the [protected failure directory](#failure-diagnostics).
+Inspect `failure` for the typed stage, reason and category, and `fatal` for
+the phase, last entered checkpoint, exception chain and source frames. The
+report records order identity, date and available item facts where relevant.
+Expected and observed detail identities, summary and Grand Total counts,
+parsed amounts, and reconciliation are kept when available. Navigation evidence
+uses fixed route names and status codes. The failure-time DOM probe collects
+bounded selector counts and recognized merchandise titles before browser cleanup.
+Missing or unsafe fields are omitted. The report marks unavailable DOM,
+unusable sections and truncated content.
 
-- `retail-dom` identifies a rejected purchased-item container, row scope,
-  field ownership or bound, or a row's title, current INR price or quantity
-  evidence. `RETAIL_PRICE_EVIDENCE_MISSING` means no candidate satisfied
-  both the existing visibility and INR format checks. The supported
-  accessibility layout has one owned price wrapper with two leaf values.
-  The `a-offscreen` representation has computed opacity zero and the
-  visually rendered sibling is marked `aria-hidden="true"`. Both must
-  independently parse to the reader's INR amount. Unexpected structure or
-  visibility fails with `RETAIL_PRICE_PAIR_STRUCTURE` or
-  `RETAIL_PRICE_PAIR_NOT_CURRENT`.
-- `retail-comparison` identifies missing proof, empty extracted items, a
-  count mismatch, an invalid row, or the first failed URL/path, ASIN, name,
-  quantity or price comparison. `RETAIL_PRICE_MISMATCH` means at least one
-  candidate did not parse to the extracted unit-price amount.
+Existing discovery and retail checks contribute nested `discovery` and `retail`
+evidence. Discovery records the first rejected predicate, filter, current page,
+cursor and known counts. Retail records the first rejected DOM or comparison
+predicate and available line indexes and counts. Relevant actual and expected
+retail values appear in `fatal.comparison`. Share only fixed codes and counts.
 
-Only the first rejection in validation order is reported. A browser-wide
-rejection takes precedence over extracted item counts, and counts take
-precedence over row inspection. `rowIndex`, when available, is zero-based
-(0–99). Available `containerCount`, `rowCount`, `itemCount` and
-`matchCount` are bounded to 0–100. `matchCount` counts candidate fields
-for a cardinality check. Unexpected errors or unavailable local storage can
-leave no retail report. The report contains no purchase values, identities,
-page content or exception text. Share only the fixed stage/reason and any
-needed bounded indexes or counts after local inspection. Keep report files
-out of repositories and synced folders.
-
-The fatal status remains `AMAZON_RESILIENT_FATAL SYSTEMIC_FAILURE` with
-exit `1` and no new export. The retail report does not change financial
-validation, reconciliation or the consumer envelope.
-
-#### Owner-local discovery failure diagnostics
-
-A resilient discovery rejection can also leave a `failure-*.json` report in
-the [same protected directory](#failure-diagnostics). Look for
-`stage: "discovery"` and the first failed `predicate`. The report can include
-the filter, one-based page, zero-based card position, a canonical order ID,
-and bounded counts, cursor and pager facts available at rejection. During
-card validation the observed count is progress through the current page.
-For a credit-card bill candidate the predicate identifies the failed business
-fact, such as the transaction identity or type, the owned action or title,
-or additional merchandise evidence.
-
-Reports use the shared restrictive permissions, atomic writes and
-retention rules. Keep report files and real order IDs local. When adding a
-regression, copy only the structural relationships into invented fixtures.
-The reports contain no source script, raw HTML, URLs, payment details or
-exception text. Failure to write a report does not change the fatal exit,
-CLI status or decision to withhold the result.
+A report write failure emits the fixed owner-local report warning to stderr.
+The PAL consumer still receives one `AMAZON_RESILIENT_FATAL` marker with
+exit 1. A fatal run withholds the envelope and preserves previous output.
+Browser shutdown and output failures use the same protected reporter.
 
 #### Discovery and historical retry
 

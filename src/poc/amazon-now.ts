@@ -2250,6 +2250,7 @@ export async function extractNowOrder(
   try {
     at("NOW_NAVIGATION");
     validateNowUrl(outerUrl, orderId);
+    trace?.navigation("expected", outerUrl);
     page.on("framenavigated", checkNavigation);
     await page.goto(outerUrl, {
       waitUntil: "domcontentloaded",
@@ -2396,6 +2397,7 @@ export async function extractNowOrder(
           authError.name === "AuthenticationRequiredError"
         ) {
           trace?.note("detail", "AUTHENTICATION_REQUIRED");
+          authError.cause ??= error;
           throw authError;
         }
         throw new DiagnosticError(
@@ -2405,6 +2407,7 @@ export async function extractNowOrder(
           authError instanceof Error && authError.name === "TimeoutError"
             ? "timeout"
             : "operation-failed",
+          { cause: error },
         );
       });
     if (
@@ -2424,6 +2427,7 @@ export async function extractNowOrder(
       error instanceof Error && error.name === "TimeoutError"
         ? "timeout"
         : "operation-failed",
+      { cause: error },
     );
     trace?.noteFailure("detail", phase, safeError);
     throw safeError;
