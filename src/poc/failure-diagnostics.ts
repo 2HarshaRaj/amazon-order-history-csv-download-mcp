@@ -1,4 +1,4 @@
-/** Owner-local evidence only. Never store raw DOM, URLs, exceptions, or extractor logs. */
+/** Protected owner-local reports. Only bounded, sanitized evidence crosses the writer. */
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
 import { constants, Stats } from "fs";
@@ -17,8 +17,16 @@ import { dirname, join, resolve } from "path";
 import { promisify } from "util";
 import { version as playwrightVersion } from "playwright/package.json";
 import { z } from "zod/v4";
+import type { Page } from "playwright";
+import {
+  captureExceptions, diagnosticRoute, fatalEvidenceSchema, type FatalEvidence, type FatalPhase,
+  type NavigationEvidence,
+} from "./fatal-evidence";
 import { resilientRetailDiagnosticSchema } from "./resilient-retail-diagnostics";
 import { discoveryDiagnosticSchema } from "./resilient-discovery-diagnostics";
+import { getDiscoveryDiagnostic } from "./resilient-discovery-diagnostics";
+import { getResilientRetailDiagnostic } from "./resilient-retail-diagnostics";
+import { ResilientExportError } from "./resilient-proof";
 
 export const DIAGNOSTIC_DIRECTORY = join(
   homedir(),
@@ -35,6 +43,7 @@ const REPORT_NAME =
 
 const failureStageSchema = z.enum([
   "browser",
+  "shutdown",
   "list",
   "detail",
   "adjustments",
@@ -91,6 +100,9 @@ export const NOW_DOM_FAILURES = [
 
 const reasonCodeSchema = z.enum([
   "BROWSER_OPEN_FAILED",
+  "BROWSER_CLOSE_FAILED",
+  "ARGUMENT_INVALID",
+  "RESULT_INVALID",
   "LIST_NAVIGATION_FAILED",
   "LIST_SELECTOR_MISSING",
   "LIST_FACTS_MISSING",
@@ -264,6 +276,10 @@ export interface FailureReport {
   events: DiagnosticEvent[];
   timings: StageTiming[];
   truncated: boolean;
+  fatal?: FatalEvidence;
+  discovery?: z.infer<typeof discoveryDiagnosticSchema>;
+  retail?: z.infer<typeof resilientRetailDiagnosticSchema>;
+  evidenceOmitted?: boolean;
 }
 
 function category(
@@ -357,7 +373,7 @@ const summaryEvidenceSchema = z
 /** Independently validate every serializable field, including all nested objects.
  * Parsing creates a fresh data-only tree; caller properties/JSON hooks are never
  * passed through. Unknown keys and unsafe values reject the entire report. */
-const failureReportSchema: z.ZodType<FailureReport> = z
+const failureReportSchema = z
   .object({
     schemaVersion: z.literal(1),
     runId: z.string().max(36).uuid(),
@@ -492,8 +508,12 @@ const failureReportSchema: z.ZodType<FailureReport> = z
       )
       .max(MAX_EVENTS),
     truncated: z.boolean(),
+    fatal: fatalEvidenceSchema.optional(),
+    discovery: discoveryDiagnosticSchema.optional(),
+    retail: resilientRetailDiagnosticSchema.optional(),
+    evidenceOmitted: z.boolean().optional(),
   })
-  .strict();
+  .strict() satisfies z.ZodType<FailureReport>;
 
 function paise(money: MoneyFact): number | undefined {
   const result = diagnosticMoney.safeParse(money);
@@ -582,8 +602,10 @@ export class DiagnosticError extends Error {
     readonly reason: ReasonCode,
     message: string,
     readonly category: "validation" | "timeout" | "operation-failed" = "validation",
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
+    this.name = "DiagnosticError";
   }
 }
 
@@ -609,6 +631,31 @@ export class FailureDiagnostics {
   private reconciliation?: Reconciliation;
   private pagesScanned = 0;
   private chromiumVersion?: string;
+  private observedPage?: Page;
+  private navigationEvents: NavigationEvidence[] = [];
+  private detailTotal?: FatalEvidence["detailTotal"];
+  private comparison?: FatalEvidence["comparison"];
+
+  observePage(page: Page): void {
+    this.observedPage = page;
+  }
+
+  navigation(event: NavigationEvidence["event"], url: string, status?: number): void {
+    if (this.navigationEvents.length >= 24) this.navigationEvents.shift();
+    this.navigationEvents.push({ event, route: diagnosticRoute(url), status });
+  }
+
+  grandTotal(evidence: NonNullable<FatalEvidence["detailTotal"]>): void {
+    this.detailTotal = { ...this.detailTotal, ...evidence };
+  }
+
+  compare(evidence: NonNullable<FatalEvidence["comparison"]>): void {
+    this.comparison = evidence;
+  }
+
+  clearNavigation(): void {
+    this.navigationEvents = [];
+  }
 
   at(stage: FailureStage, reason: ReasonCode): void {
     if (this.timings.length >= MAX_EVENTS - 1) this.timings.shift();
@@ -708,6 +755,8 @@ export class FailureDiagnostics {
     this.lineIndex = undefined;
     this.adjustmentIndex = undefined;
     this.reconciliation = undefined;
+    this.detailTotal = undefined;
+    this.comparison = undefined;
   }
   captureItems(items: ItemFacts[]): void {
     this.itemCount = items.length;
@@ -794,6 +843,85 @@ export class FailureDiagnostics {
     )
       this.note(stage, "ITEM_SHAPE_AMBIGUOUS");
   };
+  async fatalReport(error: unknown, phase: FatalPhase, authenticationRequired = false): Promise<FailureReport> {
+    // Freeze the causal exception and checkpoint before probing DOM or closing Chromium.
+    const exceptions = captureExceptions(error);
+    const report = this.report(error, authenticationRequired);
+    const fatal: FatalEvidence = {
+      phase: this.stage === "output" ? "output" : phase, checkpoint: this.reason, checkpointStage: this.stage, exceptions,
+      navigation: [...this.navigationEvents],
+      detailTotal: this.detailTotal,
+      comparison: this.comparison,
+      producerReason: error instanceof ResilientExportError ? error.reason : undefined,
+    };
+    const discovery = discoveryDiagnosticSchema.safeParse(getDiscoveryDiagnostic(error));
+    const retail = resilientRetailDiagnosticSchema.safeParse(
+      error instanceof ResilientExportError ? getResilientRetailDiagnostic(error) : undefined,
+    );
+    report.discovery = discovery.data;
+    report.retail = retail.data;
+    report.evidenceOmitted = (getDiscoveryDiagnostic(error) !== undefined && !discovery.success) ||
+      (error instanceof ResilientExportError && getResilientRetailDiagnostic(error) !== undefined && !retail.success) || undefined;
+    const page = this.observedPage;
+    if (page && phase !== "output" && phase !== "shutdown") {
+      try {
+        const route = diagnosticRoute(page.url());
+        const evidence = await page.locator("body").evaluate(root => {
+          const count = (selector: string): number => Math.min(1000, root.querySelectorAll(selector).length);
+          const names = root.querySelectorAll(
+            '[data-component="purchasedItems"] [data-component="itemTitle"], ' +
+            '[data-component="purchasedItems"] a[href*="/dp/"], ' +
+            '[data-component="purchasedItems"] a[href*="/gp/product/"], [role="dialog"] [data-component="itemTitle"]',
+          );
+          return {
+            orderCards: count(".js-order-card, .order-card"),
+            grandTotalRegions: count("#od-subtotals"),
+            grandTotalLabels: Array.from(root.querySelectorAll("#od-subtotals span, #od-subtotals th, #od-subtotals td"))
+              .slice(0, 1000).filter(node => !node.children.length && /^Grand Total\s*:?$/i.test(node.textContent?.trim() ?? "")).length,
+            purchasedItems: count('[data-component="purchasedItems"]'),
+            authControls: count('#signInSubmit,#ap_email,#ap_password,#auth-mfa-otpcode,#captchacharacters'),
+            names: Array.from(names).slice(0, 12).map(node => (node.textContent ?? "").trim().slice(0, 301)),
+            namesCount: Math.min(names.length, 1000),
+          };
+        }, undefined, { timeout: 750 });
+        const { names, namesCount, ...counts } = evidence;
+        const safeNames = names.map(safeDiagnosticTitle);
+        fatal.dom = {
+          route, ...counts, productNames: [...new Set(safeNames.filter((name): name is string => !!name))],
+          productNamesOmitted: namesCount - safeNames.filter(Boolean).length,
+        };
+      } catch {
+        fatal.domUnavailable = true;
+      }
+    }
+    const parsedFatal = fatalEvidenceSchema.safeParse(fatal);
+    report.fatal = parsedFatal.success ? parsedFatal.data : {
+      phase: fatal.phase, checkpoint: fatal.checkpoint, checkpointStage: fatal.checkpointStage,
+      exceptions, navigation: [],
+    };
+    report.evidenceOmitted ||= !parsedFatal.success || undefined;
+    if (failureReportSchema.safeParse(report).success) return report;
+
+    // An invalid optional field must not erase the exception or valid evidence.
+    const fallback = new FailureDiagnostics().report(error, authenticationRequired);
+    const fields = failureReportSchema.shape;
+    return {
+      ...fallback,
+      runId: report.runId,
+      timestamp: report.timestamp,
+      failure: report.failure,
+      order: fields.order.safeParse(report.order).data,
+      items: fields.items.safeParse(report.items).data ?? [],
+      adjustments: fields.adjustments.safeParse(report.adjustments).data ?? [],
+      reconciliation: fields.reconciliation.safeParse(report.reconciliation).data,
+      fatal: report.fatal,
+      discovery: report.discovery,
+      retail: report.retail,
+      truncated: true,
+      evidenceOmitted: true,
+    };
+  }
+
   report(error: unknown, authenticationRequired = false): FailureReport {
     const stage = error instanceof DiagnosticError ? error.stage : this.stage;
     const reason = authenticationRequired

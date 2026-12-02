@@ -3,7 +3,9 @@ import { access, readFile, readdir, rm } from "fs/promises";
 import { makeTestDirectory } from "../helpers/temp-directory";
 import {
   FailureDiagnostics,
+  type FailureReport,
   writeDiscoveryDiagnostic,
+  writeFailureReport,
   writeResilientRetailDiagnostic,
 } from "../../src/poc/failure-diagnostics";
 import { join } from "path";
@@ -130,20 +132,21 @@ const cancelledNow = (n: number): string =>
       '">View order details</a>',
     "",
   );
-const wallet = (n: number, day = 3): string =>
+const wallet = (n: number, day = 3, status = "Money added"): string =>
   card(
     n,
     day,
     '<div><div class="a-row"><div><h3>Amazon Pay Wallet</h3></div></div>' +
-      '<div class="a-row"><div><span>Money added</span></div></div>' +
-      '<a href="/dp/B000000098"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAUEBA==" width="10" height="10"></a>' +
-      '<a href="/dp/B000000098">Amazon Pay Wallet</a></div>',
+      '<div class="a-row"><div><span>' + status + '</span></div></div>' +
+      '<a href="/dp/B01LTHND2O"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAUEBA==" width="10" height="10"></a>' +
+      '<a href="/dp/B01LTHND2O">Amazon Pay Wallet</a></div>',
   );
 
 interface Reply {
   html?: string;
   redirect?: string;
   status?: number;
+  abort?: boolean;
 }
 
 testBrowser("resilient producer with offline Chromium", () => {
@@ -172,6 +175,10 @@ testBrowser("resilient producer with offline Chromium", () => {
       }
       requests.push(url);
       const reply = respond(url);
+      if (reply.abort) {
+        await route.abort("failed");
+        return;
+      }
       await route.fulfill({
         contentType: "text/html; charset=utf-8",
         body: reply.html ?? "",
@@ -193,11 +200,13 @@ testBrowser("resilient producer with offline Chromium", () => {
   ) => {
     const write = jest.fn(async () => {});
     const close = jest.fn(closeResilientBrowser);
+    const fatalReports: FailureReport[] = [];
     return {
       write,
       close,
       report,
       reportDiscovery,
+      fatalReports,
       promise: runResilientExport(
         { ...options, ...override },
         {
@@ -205,8 +214,11 @@ testBrowser("resilient producer with offline Chromium", () => {
           extract: extractResilientOrder,
           close,
           write,
-          report,
-          reportDiscovery,
+          reportFatal: async (fatal) => {
+            fatalReports.push(fatal);
+            if (fatal.retail) await report(fatal.retail);
+            if (fatal.discovery) await reportDiscovery(fatal.discovery);
+          },
         },
       ),
     };
@@ -316,7 +328,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     }
   });
 
-  test("the default resilient runner does not publish when Chromium shutdown rejects", async () => {
+  test("the resilient runner retains the Chromium shutdown cause and does not publish", async () => {
     respond = (url) =>
       isList(url) ? { html: card(1) + end } : conventional(url);
     const directory = await makeTestDirectory("resilient-close-");
@@ -325,9 +337,16 @@ testBrowser("resilient producer with offline Chromium", () => {
       .spyOn(context, "close")
       .mockRejectedValueOnce(new Error("synthetic shutdown failure"));
     try {
-      await expect(
-        runResilientExport({ ...options, output }),
-      ).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+      const result = run({ output });
+      await expect(result.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+      expect(result.fatalReports[0].fatal).toMatchObject({
+        phase: "shutdown",
+        exceptions: [
+          { name: "ResilientExportError", message: "SYSTEMIC_FAILURE" },
+          { name: "Error", message: "synthetic shutdown failure" },
+        ],
+      });
+      expect(result.write).not.toHaveBeenCalled();
       expect(
         requests.some((url) => url.searchParams.get("orderID") === id(1)),
       ).toBe(true);
@@ -337,6 +356,61 @@ testBrowser("resilient producer with offline Chromium", () => {
       await rm(directory, { recursive: true, force: true });
     }
   }, 15000);
+
+  test("a failed and a successful wallet card count toward coverage without consuming merchandise slots or requesting detail", async () => {
+    respond = url => isList(url)
+      ? { html: count(3) + wallet(9, 3, "Payment failed") + wallet(8) + card(1) + end }
+      : conventional(url);
+    const result = await run({ maxOrders: 1 }).promise;
+    expect(result.coverage).toMatchObject({ declaredCount: 3, observedCount: 3, outsideWindowCount: 0 });
+    expect(result.counts).toMatchObject({ selected: 1, verified: 1, excluded: 2, walletFunding: 2 });
+    expect(requests.filter(isDetails).map(url => url.searchParams.get("orderID"))).toEqual([id(1)]);
+  });
+
+  test("persists the real missing Grand Total exception, selected identity, product, DOM and navigation", async () => {
+    respond = url => isList(url) ? { html: card(1) + end } : {
+      html: '<div class="a-box" data-component="purchasedItems"><a href="/dp/B000000091">Invented retail product</a></div>',
+    };
+    const runResult = run();
+    await expect(runResult.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    const [report] = runResult.fatalReports;
+    expect(report).toMatchObject({
+      failure: { stage: "detail", reason: "DETAIL_TOTAL_MISSING", category: "validation" },
+      order: { orderId: id(1), orderDate: "2026-09-03" },
+      fatal: {
+        phase: "order", checkpoint: "DETAIL_TOTAL_READ_FAILED",
+        exceptions: [expect.objectContaining({
+          name: "DiagnosticError", message: "Order-detail Grand Total is missing.",
+          source: { file: expect.stringContaining("order-total.ts"), function: "extractDetailOrderTotal", line: expect.any(Number), column: expect.any(Number) },
+        })],
+        detailTotal: { expectedOrderId: id(1), actualOrderId: id(1), summaryCount: 0, expectedSummaryCount: 1 },
+        dom: { grandTotalRegions: 0, purchasedItems: 1, productNames: ["Invented retail product"] },
+        navigation: expect.arrayContaining([{ event: "response", route: "/gp/your-account/order-details", status: 200 }]),
+      },
+    });
+    const directory = await makeTestDirectory("missing-grand-total-");
+    try {
+      await writeFailureReport(report, directory);
+      const [file] = await readdir(directory);
+      expect(JSON.parse(await readFile(join(directory, file), "utf8")).failure.reason).toBe("DETAIL_TOTAL_MISSING");
+      expect(runResult.write).not.toHaveBeenCalled();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("an aborted navigation preserves the original Playwright failure inside the route wrapper", async () => {
+    respond = url => isList(url) ? { html: card(1) + end } : { abort: true };
+    const result = run();
+    await expect(result.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(result.fatalReports[0].fatal).toMatchObject({
+      phase: "order", checkpoint: "DETAIL_NAVIGATION_FAILED",
+      exceptions: [expect.objectContaining({ name: "ResilientExportError" }),
+        expect.objectContaining({ message: expect.stringContaining("net::ERR_FAILED") })],
+      navigation: expect.arrayContaining([expect.objectContaining({ event: "failed", route: "/gp/your-account/order-details" })]),
+    });
+    expect(result.write).not.toHaveBeenCalled();
+  });
 
   test("legacy browser cleanup retains its best-effort behavior", async () => {
     respond = () => ({ html: count(0) });

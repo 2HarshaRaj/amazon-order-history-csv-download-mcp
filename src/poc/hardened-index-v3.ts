@@ -298,11 +298,13 @@ async function getBrowserContext(
 }
 
 async function getPage(diagnostics?: FailureDiagnostics): Promise<Page> {
+  diagnostics?.at("browser", "BROWSER_OPEN_FAILED");
   const context = await getBrowserContext(diagnostics);
   if (!page || page.isClosed()) {
     const pages = context.pages();
     page = pages[0] || (await context.newPage());
   }
+  diagnostics?.observePage(page);
   return page;
 }
 
@@ -349,7 +351,8 @@ async function requireAuthentication(targetPage: Page): Promise<void> {
   }
 }
 
-async function requireResilientAuthentication(targetPage: Page): Promise<void> {
+async function requireResilientAuthentication(targetPage: Page, trace?: FailureDiagnostics): Promise<void> {
+  trace?.at("browser", "AUTHENTICATION_REQUIRED");
   const url = amazonUrl(targetPage.url());
   if (!url) throw new ResilientExportError("ROUTE_UNSAFE");
   if (isChallengeUrl(url) || await targetPage.locator(
@@ -440,12 +443,15 @@ async function readCurrentOrderPage(
   function unresolved(
     predicate: DiscoveryRejection["predicate"],
     reason: "LIST_FACTS_MISSING" | "LIST_ORDER_UNRESOLVED" = "LIST_ORDER_UNRESOLVED",
+    cause?: unknown,
   ): never {
     diagnostics?.listAudit("LIST_ORDER_UNRESOLVED", 1);
     const error = new DiagnosticError(
       "list",
       reason,
       "A visible order card could not be independently accounted for.",
+      "validation",
+      { cause },
     );
     throw proof ? attachDiscoveryDiagnostic(error, { phase: "card", predicate, listReason: reason }) : error;
   }
@@ -471,7 +477,11 @@ async function readCurrentOrderPage(
       continue;
     }
     diagnostics?.listCandidate();
-    const text = await card.innerText({ timeout: 1500 }).catch(() => "");
+    let textReadError: unknown;
+    const text = await card.innerText({ timeout: 1500 }).catch(error => {
+      textReadError = error;
+      return "";
+    });
     const nested = await card.evaluate(
       (root, selector) => Boolean(root.parentElement?.closest(selector)),
       ORDER_CARD_SELECTOR,
@@ -492,7 +502,7 @@ async function readCurrentOrderPage(
         unresolved("CARD_NESTED_RECORD");
       continue;
     }
-    if (!text) unresolved("CARD_TEXT_MISSING", "LIST_FACTS_MISSING");
+    if (!text) unresolved("CARD_TEXT_MISSING", "LIST_FACTS_MISSING", textReadError);
 
     let identityText = text;
     const headers = card.locator(
@@ -516,11 +526,13 @@ async function readCurrentOrderPage(
     if (proof) proof.orderId = orderId ?? undefined;
     if (!orderId) unresolved("CARD_ID_MISSING", "LIST_FACTS_MISSING");
     if (orderDateKey === null) unresolved("CARD_DATE_MISSING", "LIST_FACTS_MISSING");
+    let validDate: number;
     try {
-      if (parseInputDate(keyToIso(orderDateKey)) !== orderDateKey) unresolved("CARD_DATE_INVALID");
-    } catch {
-      unresolved("CARD_DATE_INVALID");
+      validDate = parseInputDate(keyToIso(orderDateKey));
+    } catch (error) {
+      unresolved("CARD_DATE_INVALID", undefined, error);
     }
+    if (validDate !== orderDateKey) unresolved("CARD_DATE_INVALID");
     const cardEvidence = proof && await readCardEvidence(card, orderId, ORDER_CARD_SELECTOR);
     if (proof && cardEvidence) {
       if (proof.seen.has(orderId.toLowerCase())) unresolved("CARD_ALREADY_SEEN");
@@ -538,7 +550,7 @@ async function readCurrentOrderPage(
     try {
       if (await verifyCreditCardBillPaymentCard(card, orderId, ORDER_CARD_SELECTOR)) {
         const evidence = cardEvidence ?? await readCardEvidence(card, orderId, ORDER_CARD_SELECTOR)
-          .catch((): never => { throw unverifiedCreditCardBill(); });
+          .catch((error: unknown): never => { throw unverifiedCreditCardBill(error); });
         if (parseOrderIdFromText(evidence.header) !== orderId ||
             parseOrderDateFromText(evidence.header) !== orderDateKey ||
             !await verifyCreditCardBillPaymentCard(card, orderId, ORDER_CARD_SELECTOR))
@@ -775,8 +787,6 @@ async function readCurrentOrderPage(
         selectedIndexes.set(orderId, orderIndex);
         diagnostics?.select(order, orderIndex);
       }
-      if (wallet === "unverified")
-        diagnostics?.note("list", "LIST_WALLET_LABEL_UNVERIFIED");
       if (wallet === "unavailable")
         diagnostics?.note("list", "LIST_WALLET_EVIDENCE_UNAVAILABLE");
       await recordWalletCardDiagnostic(
@@ -997,15 +1007,18 @@ export async function listOrdersWithCoverage(
       },
       async () => {
         diagnostics.at("list", "LIST_NAVIGATION_FAILED");
+        diagnostics.navigation("expected", next);
         await targetPage.goto(next, {
           waitUntil: "domcontentloaded",
           timeout: 15000,
         });
-        await requireResilientAuthentication(targetPage);
+        await requireResilientAuthentication(targetPage, diagnostics);
+        diagnostics.at("list", "LIST_SELECTOR_MISSING");
         await targetPage
           .locator(ORDER_CARD_SELECTOR + ", .num-orders, #time-filter")
           .first()
           .waitFor({ state: "attached", timeout: 3000 });
+        diagnostics.at("list", "LIST_FACTS_MISSING");
         const parsed = await readCurrentOrderPage(targetPage, diagnostics, {
           startKey,
           endKey,
@@ -1038,9 +1051,11 @@ export async function listOrdersWithCoverage(
           index,
           ORDER_CARD_SELECTOR,
         );
-        await requireResilientAuthentication(targetPage);
+        await requireResilientAuthentication(targetPage, diagnostics);
+        diagnostics.at("list", "LIST_FACTS_MISSING");
         return evidence;
       },
+      diagnostics,
     ).catch((error: unknown): never => {
       if (error instanceof ResilientExportError && error.reason === "ROUTE_UNSAFE" && navigationMismatch)
         attachDiscoveryDiagnostic(error, { phase: "navigation", ...navigationMismatch });
@@ -1186,7 +1201,10 @@ export async function extractOrderItems(
   resilient = false,
 ) {
   const targetPage = await getPage(trace);
-  const authenticate = resilient ? requireResilientAuthentication : requireAuthentication;
+  const authenticate = async (target: Page): Promise<void> => {
+    if (resilient) await requireResilientAuthentication(target, trace);
+    else await requireAuthentication(target);
+  };
   trace?.at("detail", "DETAIL_NAVIGATION_FAILED");
   await authenticate(targetPage);
   if (listedOrder?.nowDetailUrl) {
@@ -1204,12 +1222,15 @@ export async function extractOrderItems(
   }
   const header = directHeader(orderId);
 
+  trace?.at("detail", "DETAIL_NAVIGATION_FAILED");
+  trace?.navigation("expected", header.detailUrl);
   await targetPage.goto(header.detailUrl, {
     waitUntil: "domcontentloaded",
     timeout: 15000,
   });
   await authenticate(targetPage);
-  if (resilient) await rejectConflictingDetailIdentity(targetPage, orderId);
+  trace?.at("detail", "DETAIL_ORDER_MISMATCH");
+  if (resilient) await rejectConflictingDetailIdentity(targetPage, orderId, trace);
   trace?.at("detail", "DETAIL_SELECTOR_MISSING");
   await targetPage
     .waitForSelector(
@@ -1240,7 +1261,7 @@ export async function extractOrderItems(
     orderId, listedOrder, cancellationConfirmed, adjustments,
   ) !== null;
   const detailOrderTotal = await extractDetailOrderTotal(
-    targetPage, orderId, allowMissingTotal,
+    targetPage, orderId, allowMissingTotal, trace,
   );
   trace?.authoritativeTotal(detailOrderTotal);
 
@@ -1254,7 +1275,6 @@ export async function extractOrderItems(
     trace?.noteFailure("items", "ITEM_EXTRACTION_FAILED", error);
     return [];
   });
-  if (resilient) await verifyResilientRetailItems(targetPage, items);
   trace?.captureItems(
     items.map((item) => ({
       asin: item.asin,
@@ -1264,6 +1284,7 @@ export async function extractOrderItems(
       itemTotal: item.totalPrice,
     })),
   );
+  if (resilient) await verifyResilientRetailItems(targetPage, items, trace);
   if (!items.length) trace?.note("items", "ITEMS_EMPTY");
   let source = "order-detail";
 
@@ -1345,16 +1366,19 @@ export async function extractResilientOrder(
 ): Promise<Awaited<ReturnType<typeof extractOrderItems>>> {
   const target = page;
   if (!target || target.isClosed()) throw new ResilientExportError("SYSTEMIC_FAILURE");
+  trace.observePage(target);
   const id = summary.orderId;
   if (summary.hfcDetailUrl) {
     const url = amazonUrl(summary.hfcDetailUrl);
     if (!url || !isHfcUrl(url, id)) throw new ResilientExportError("ROUTE_UNSAFE");
     await withNavigationProof(target, candidate => isHfcUrl(candidate, id), async () => {
+      trace.navigation("expected", url.href);
       await target.goto(url.href, { waitUntil: "domcontentloaded", timeout: 15000 });
-      await requireResilientAuthentication(target);
+      await requireResilientAuthentication(target, trace);
+      trace.at("detail", "DETAIL_SELECTOR_MISSING");
       await target.getByText(/^Transaction details$/i).first().waitFor({ timeout: 3000 });
-      await rejectConflictingDetailIdentity(target, id);
-    });
+      await rejectConflictingDetailIdentity(target, id, trace);
+    }, trace);
     throw new UnresolvedOrderError("HFC_VOUCHER_UNSUPPORTED");
   }
   const allows = (url: URL): boolean => summary.nowDetailUrl !== undefined
@@ -1368,10 +1392,13 @@ export async function extractResilientOrder(
     if (!summary.fullCancellation || !route || !allows(route))
       throw new ResilientExportError("ROUTE_UNSAFE");
     await withNavigationProof(target, allows, async () => {
+      trace.navigation("expected", route.href);
       await target.goto(route.href, { waitUntil: "domcontentloaded", timeout: 15000 });
-      await requireResilientAuthentication(target);
+      await requireResilientAuthentication(target, trace);
+      trace.at("detail", "DETAIL_SELECTOR_MISSING");
       await target.waitForURL(url => url.pathname === "/tez/browse/orderTracking", { timeout: 5000 });
-      await requireResilientAuthentication(target);
+      await requireResilientAuthentication(target, trace);
+      trace.at("detail", "DETAIL_ORDER_MISMATCH");
       const current = amazonUrl(target.url());
       if (!current || !allows(current)) throw new ResilientExportError("ROUTE_UNSAFE");
       const cancelText = /^(?:Order cancelled|Your order (?:is|was|has been) cancelled)$/i;
@@ -1400,11 +1427,11 @@ export async function extractResilientOrder(
           !/\b(?:partially cancel|some items (?:were )?cancel|partially fulfilled)\b/i.test(shown);
       }, { id, statusPattern: cancelText.source });
       if (!ownsCancellation) throw new ResilientExportError("ROUTE_UNSAFE");
-    });
+    }, trace);
     throw new UnresolvedOrderError("NOW_CANCELLATION_UNSUPPORTED");
   }
   return withNavigationProof(target, allows, () =>
-    extractOrderItems(id, trace.itemDiagnostics, summary, trace, true));
+    extractOrderItems(id, trace.itemDiagnostics, summary, trace, true), trace);
 }
 
 const tools: Tool[] = [
@@ -1500,10 +1527,13 @@ export async function closeResilientBrowser(): Promise<void> {
   const healthy = context !== null && page !== null && !page.isClosed();
   try {
     await context?.close();
-  } catch {
-    throw new ResilientExportError("SYSTEMIC_FAILURE");
+  } catch (error) {
+    throw new ResilientExportError("SYSTEMIC_FAILURE", { cause: error });
   }
-  if (!healthy) throw new ResilientExportError("SYSTEMIC_FAILURE");
+  if (!healthy)
+    throw new ResilientExportError("SYSTEMIC_FAILURE", {
+      cause: new Error("Chromium context or active page was unavailable before shutdown."),
+    });
 }
 
 export async function closeBrowser(): Promise<void> {

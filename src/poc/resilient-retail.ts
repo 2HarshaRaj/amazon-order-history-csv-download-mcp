@@ -4,6 +4,7 @@ import type { Item } from "../core/types/item";
 import { extractAsinFromUrl } from "../core/types/item";
 import { parseHeaderTotalText } from "./order-total";
 import { amazonUrl, ResilientExportError } from "./resilient-proof";
+import { safeDiagnosticTitle, type FailureDiagnostics } from "./failure-diagnostics";
 import {
   MAX_RETAIL_ROWS,
   resilientRetailFailure,
@@ -14,18 +15,18 @@ import {
 export async function rejectConflictingDetailIdentity(
   page: Page,
   orderId: string,
+  trace?: FailureDiagnostics,
 ): Promise<void> {
-  const valid = await page.evaluate((expected) => {
+  const conflict = await page.evaluate((expected) => {
     const nodes = Array.from(document.body.querySelectorAll("*"));
-    if (nodes.length > 12000) return false;
-    if (
-      nodes.some(
-        (el) =>
-          el.hasAttribute("data-order-id") &&
-          el.getAttribute("data-order-id") !== expected,
-      )
-    )
-      return false;
+    if (nodes.length > 12000) return {};
+    const idPattern = /^(?:[A-Z0-9]{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
+    const owner = nodes.find(el =>
+      el.hasAttribute("data-order-id") && el.getAttribute("data-order-id") !== expected);
+    if (owner) {
+      const actual = owner.getAttribute("data-order-id") ?? "";
+      return { actual: idPattern.test(actual) ? actual : undefined };
+    }
     const text = nodes
       .filter((el) => !el.closest("script,style,template"))
       .flatMap((el) =>
@@ -34,13 +35,17 @@ export async function rejectConflictingDetailIdentity(
           .map((node) => node.textContent ?? ""),
       )
       .join(" ");
-    return Array.from(
+    const mismatch = Array.from(
       text.matchAll(
         /\bOrder\s*(?:#|ID\b|number\b)\s*:?[\s#]*((?:[A-Z0-9]{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))/gi,
       ),
-    ).every((match) => match[1] === expected);
+    ).find((match) => match[1] !== expected);
+    return mismatch ? { actual: mismatch[1] } : null;
   }, orderId);
-  if (!valid) throw new ResilientExportError("ROUTE_UNSAFE");
+  if (conflict) {
+    trace?.compare({ field: "detail-order-id", expected: orderId, actual: conflict.actual });
+    throw new ResilientExportError("ROUTE_UNSAFE");
+  }
 }
 
 type RetailRow = {
@@ -60,6 +65,7 @@ type RetailProof =
 export async function verifyResilientRetailItems(
   page: Page,
   items: Item[],
+  trace?: FailureDiagnostics,
 ): Promise<void> {
   const proof = await page.evaluate((limit): RetailProof => {
     const current = (
@@ -282,6 +288,7 @@ export async function verifyResilientRetailItems(
 
   // A later DOM row rejection must not mask an earlier row comparison failure.
   proof.forEach((row, index): void => {
+    trace?.item(index);
     const rowIndex = index < MAX_RETAIL_ROWS ? index : undefined;
     if (!row) return reject("RETAIL_ROW_INVALID", rowIndex);
     if ("reason" in row)
@@ -297,13 +304,21 @@ export async function verifyResilientRetailItems(
     if (!link) return reject("RETAIL_PRODUCT_URL_UNSAFE", rowIndex);
     if (!/^\/(?:dp|gp\/product)\/[A-Z0-9]{10}(?:\/|$)/.test(link.pathname))
       return reject("RETAIL_PRODUCT_PATH_INVALID", rowIndex);
-    if (extractAsinFromUrl(link.href) !== item.asin)
+    const asin = extractAsinFromUrl(link.href);
+    if (asin !== item.asin) {
+      trace?.compare({ field: "retail-asin", actual: asin, expected: /^[A-Z0-9]{10}$/.test(item.asin ?? "") ? item.asin : undefined });
       return reject("RETAIL_ASIN_MISMATCH", rowIndex);
-    if (row.name !== item.name) return reject("RETAIL_NAME_MISMATCH", rowIndex);
+    }
+    if (row.name !== item.name) {
+      trace?.compare({ field: "retail-title", actual: safeDiagnosticTitle(row.name), expected: safeDiagnosticTitle(item.name) });
+      return reject("RETAIL_NAME_MISMATCH", rowIndex);
+    }
     if (!Number.isSafeInteger(row.quantity))
       return reject("RETAIL_QUANTITY_UNSAFE", rowIndex);
-    if (row.quantity !== item.quantity)
+    if (row.quantity !== item.quantity) {
+      trace?.compare({ field: "retail-quantity", actual: row.quantity, expected: item.quantity });
       return reject("RETAIL_QUANTITY_MISMATCH", rowIndex);
+    }
     if (
       item.unitPrice.currency !== "INR" ||
       row.values.some(
@@ -311,7 +326,17 @@ export async function verifyResilientRetailItems(
           parseHeaderTotalText("Total " + value)?.amount !==
           item.unitPrice.amount,
       )
-    )
+    ) {
+      trace?.compare({
+        field: "retail-unit-price-paise",
+        actual: row.values.slice(0, 12).map(value => {
+          const amount = parseHeaderTotalText("Total " + value)?.amount;
+          return amount === undefined ? null : Math.round(amount * 100);
+        }),
+        expected: Number.isSafeInteger(Math.round(item.unitPrice.amount * 100))
+          ? Math.round(item.unitPrice.amount * 100) : undefined,
+      });
       return reject("RETAIL_PRICE_MISMATCH", rowIndex);
+    }
   });
 }

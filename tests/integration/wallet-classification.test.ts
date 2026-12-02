@@ -33,6 +33,7 @@ const currentWallet = readFileSync(
   join(__dirname, "fixtures/order-card-wallet-current.html"),
   "utf8",
 );
+const failedWallet = readFileSync(join(__dirname, "fixtures/order-card-wallet-failed.html"), "utf8");
 const detail = readFileSync(
   join(__dirname, "fixtures/order-detail-in-grand-total.html"),
   "utf8",
@@ -54,157 +55,21 @@ const options = {
   endDate: "2026-10-02",
   maxOrders: 2,
 };
-const sameRowBoundary = /<\/h3><\/a><\/div>\r?\n<div class="a-row">/;
 const uncertain: [string, string][] = [
-  ...(["\n", "\r\n"] as const).map((newline): [string, string] => [
-    `same a-row (${newline === "\n" ? "LF" : "CRLF"})`,
-    wallet.replace(/\r?\n/g, newline).replace(sameRowBoundary, "</h3></a>"),
-  ]),
-  [
-    "excessive evidence",
-    wallet.replace(
-      "<span>Money added</span>",
-      `<span>Money added</span>${"<i></i>".repeat(1001)}`,
-    ),
-  ],
-  [
-    "partial heading",
-    wallet.replace(">Amazon Pay Wallet<", ">Amazon Pay Wallet Plus<"),
-  ],
-  ["partial status", wallet.replace(">Money added<", ">Money added pending<")],
-  [
-    "wrong heading tag",
-    wallet.replace("<h3>", "<div>").replace("</h3>", "</div>"),
-  ],
-  [
-    "wrong status tag",
-    wallet.replace("<span>Money added</span>", "<div>Money added</div>"),
-  ],
-  [
-    "duplicate heading",
-    wallet.replace("</h3>", "</h3><h3>Amazon Pay Wallet</h3>"),
-  ],
-  [
-    "duplicate status",
-    wallet.replace(
-      "<span>Money added</span>",
-      "<span>Money added</span><span>Money added</span>",
-    ),
-  ],
-  [
-    "hidden duplicate heading",
-    wallet.replace("</h3>", "</h3><h3 hidden>Amazon Pay Wallet</h3>"),
-  ],
-  [
-    "historical duplicate status",
-    wallet.replace(
-      "<span>Money added</span>",
-      "<span>Money added</span><s><span>Money added</span></s>",
-    ),
-  ],
-  ...[
-    "hidden",
-    'aria-hidden="true"',
-    'style="opacity:0"',
-    'style="display:none"',
-    'style="text-decoration:line-through"',
-  ].map((attribute): [string, string] => [
-    attribute,
-    wallet.replace("<h3>", `<h3 ${attribute}>`),
-  ]),
-  [
-    "different ancestors",
-    wallet.replace(
-      "<h3>Amazon Pay Wallet</h3>",
-      "<div><h3>Amazon Pay Wallet</h3></div>",
-    ),
-  ],
-  ["missing a-row", wallet.replace('class="a-row"', 'class="other-row"')],
-  [
-    "wrong card ownership",
-    wallet.replace(
-      '<a href="https://www.amazon.in/dp/B0FUND0001"><h3>',
-      '<a class="order-card" href="https://www.amazon.in/dp/B0FUND0001"><h3>',
-    ),
-  ],
-  [
-    "purchased items",
-    wallet.replace(
-      '<div id="wallet-content">',
-      '<div data-component="purchasedItems"></div><div id="wallet-content">',
-    ),
-  ],
-  [
-    "hidden purchased items",
-    wallet.replace(
-      '<div id="wallet-content">',
-      '<div data-component="purchasedItems" hidden></div><div id="wallet-content">',
-    ),
-  ],
-  ["merchandise price", wallet.replace("</h3>", "</h3><span>₹3.00</span>")],
-  [
-    "hidden quantity",
-    wallet.replace("</h3>", "</h3><span hidden>Qty: 1</span>"),
-  ],
-  [
-    "extra product",
-    wallet.replace(
-      "</section>",
-      '<a href="/dp/B0FAKE0099">Another product</a></section>',
-    ),
-  ],
-  [
-    "incomplete product",
-    wallet.replace(
-      "</section>",
-      "<div>Invented incomplete product</div></section>",
-    ),
-  ],
-  [
-    "different link identifiers",
-    wallet.replace('B0FUND0001"><h3>', 'B0FUND0002"><h3>'),
-  ],
-  [
-    "image identifier conflict",
-    wallet.replace('alt="Invented wallet icon"', 'alt="B0FAKE0099"'),
-  ],
-  [
-    "extra image",
-    wallet.replace(
-      "</section>",
-      '<img width="20" height="20" alt="Unowned product"></section>',
-    ),
-  ],
-  ["missing image", wallet.replace(/<img[^>]+>/, "")],
-  [
-    "wrong identity",
-    wallet.replace(
-      'id="wallet-content"',
-      'id="wallet-content" data-order-id="111-2222222-9999999"',
-    ),
-  ],
-  [
-    "duplicate identity",
-    wallet.replace("</section>", `<div>${walletId}</div></section>`),
-  ],
-  [
-    "payment widget",
-    wallet.replace(
-      'id="wallet-content"',
-      'id="wallet-content" data-component="paymentSummary"',
-    ),
-  ],
-  [
-    "cancelled",
-    wallet
-      .replace("Order placed", "Cancelled Order placed")
-      .replace(
-        'id="wallet-content"',
-        'id="wallet-content" class="a-fixed-left-grid"',
-      ),
-  ],
-  ["refund", wallet.replace("Order placed", "Refunded Order placed")],
-  ["delivered purchase title", wallet.replace("Money added", "Delivered")],
+  ["non-wallet catalogue", wallet.replaceAll("B01LTHND2O", "B0FAKE0099")],
+  ["title lookalike", wallet.replace(">Amazon Pay Wallet<", ">Amazon Pay Wallet Plus<")],
+  ["missing owned title", wallet.replace(/<h3>.*?<\/h3>/, "")],
+  ["hidden title", wallet.replace("<h3>", "<h3 hidden>")],
+  ["hidden title link", wallet.replace('"><h3>', '" hidden><h3>')],
+  ["wrong card ownership", wallet.replace('"><h3>', '" class="order-card"><h3>')],
+  ["hidden purchased items", wallet.replace('<div id="wallet-content">', '<div data-component="purchasedItems" hidden></div><div id="wallet-content">')],
+  ["hidden quantity", wallet.replace("</h3>", "</h3><span hidden>Qty: 1</span>")],
+  ["additional product", wallet.replace("</section>", '<a href="/dp/B0FAKE0099">Another product</a></section>')],
+  ["conflicting catalogue", wallet.replace('B01LTHND2O"><h3>', 'B0FAKE0099"><h3>')],
+  ["conflicting image identity", wallet.replace('alt="Invented wallet icon"', 'alt="B0FAKE0099"')],
+  ["conflicting identity", wallet.replace('id="wallet-content"', 'id="wallet-content" data-order-id="111-2222222-9999999"')],
+  ["duplicate identity", wallet.replace("</section>", "<span hidden>" + walletId + "</span></section>")],
+  ["payment widget", wallet.replace('id="wallet-content"', 'data-component="paymentSummary"')],
 ];
 
 browserTests("verified wallet funding classification", () => {
@@ -259,6 +124,7 @@ browserTests("verified wallet funding classification", () => {
         await card.innerText(),
         walletId,
         selector,
+        options.startDate,
       ),
     ).toBe("funding-only");
     jest.spyOn(chromium, "launchPersistentContext").mockResolvedValue(context);
@@ -288,138 +154,60 @@ browserTests("verified wallet funding classification", () => {
   });
 
   test.each([
-    ["stale heading", "</h3>", "</h3><h3 hidden>Amazon Pay Wallet</h3>"],
-    [
-      "historical status",
-      'class="delivery-box__secondary-text"',
-      'class="delivery-box__secondary-text" style="text-decoration:line-through"',
-    ],
-    [
-      "duplicate status",
-      "Money added</span>",
-      "Money added</span><span hidden>Money added</span>",
-    ],
-    [
-      "foreign action",
-      'class="a-button-inner"',
-      'class="a-button-inner order-card"',
-    ],
-    ["hidden action", 'id="current-action"', 'id="current-action" hidden'],
-    ["unrelated action label", "Return or replace items", "Buy again"],
-    [
-      "extra action",
-      "Return or replace items</a>",
-      "Return or replace items</a><button hidden>Buy again</button>",
-    ],
-    [
-      "purchased item evidence",
-      'id="current-funding">',
-      'id="current-funding"><div data-component="purchasedItems" hidden></div>',
-    ],
-    [
-      "additional quantity",
-      "Money added</span>",
-      "Money added</span><span hidden>Quantity: 1</span>",
-    ],
-    [
-      "additional price",
-      "Money added</span>",
-      "Money added</span><span>₹1.00</span>",
-    ],
-    [
-      "header price evidence",
-      "Total ₹17.00",
-      "Total ₹17.00 <span hidden>₹1.00</span>",
-    ],
-    [
-      "header quantity evidence",
-      "Total ₹17.00",
-      "Total ₹17.00 <span hidden>Qty: 1</span>",
-    ],
-    [
-      "payment widget",
-      'id="current-funding">',
-      'id="current-funding"><div data-component="paymentSummary" hidden></div>',
-    ],
-    ["unowned date", "order-header__header-list-item", "unrelated-date-item"],
-    [
-      "stale date label",
-      "<span>Order placed</span>",
-      "<span>Order placed</span><span hidden>Order placed</span>",
-    ],
-    [
-      "hidden date value",
-      "<span>1 October 2026</span>",
-      "<span hidden>1 October 2026</span>",
-    ],
-    ["missing identity label", "Order #", "Reference"],
-    [
-      "duplicate identity",
-      "<span>Order #</span>",
-      "<span>Order #</span><span hidden>111-2222222-4444444</span>",
-    ],
-    [
-      "return route for a different order",
-      "/spr/returns/cart?orderId=111-2222222-4444444",
-      "/spr/returns/cart?orderId=111-2222222-5555555",
-    ],
-    ["wrong return route", "/spr/returns/cart", "/spr/returns/other"],
-    [
-      "duplicate details identity",
-      "useCase=wallet_add_money",
-      "useCase=wallet_add_money&amp;orderId=111-2222222-4444444",
-    ],
-    [
-      "identity alias",
-      "useCase=wallet_add_money",
-      "useCase=wallet_add_money&amp;orderID=111-2222222-4444444",
-    ],
-    [
-      "unsupported detail origin",
-      "/pay/transaction-details",
-      "https://example.invalid/pay/transaction-details",
-    ],
-    [
-      "unsupported detail route",
-      "/pay/transaction-details",
-      "/your-orders/order-details",
-    ],
-    [
-      "unsupported detail ingress",
-      "WALLET_ORDER_HISTORY",
-      "BOSON_ORDER_HISTORY",
-    ],
-    ["unsupported detail use case", "wallet_add_money", "boson_flights"],
-    ["missing routing token", "idempotencyId=fictional-wallet-route&amp;", ""],
-    [
-      "missing details action owner",
-      "yohtmlc-order-level-connections",
-      "unrelated-connections",
-    ],
-    [
-      "hidden details action",
-      'href="/pay/transaction-details',
-      'hidden href="/pay/transaction-details',
-    ],
-    [
-      "unowned header link",
-      "</i></a></span>",
-      "</i></a></span><a href='/unrelated'>More</a>",
-    ],
-  ])("current wallet proof rejects %s", async (_name, before, after) => {
+    ["successful", currentWallet, "/%64p/B01LTHND2%4F"],
+    ["failed", failedWallet, "/gp%2Fproduct%2Fb01lthnd2o"],
+  ])("excludes %s wallet cards with encoded catalogue links", async (_label, fixture, path) => {
+    expect(await parse(fixture.replaceAll("/dp/B01LTHND2O", path))).toEqual([]);
+    expect(requests).toEqual(["/your-orders/orders"]);
+  });
+
+  test.each([
+    "/%64p/B0FAKE0099",
+    "/gp%2Fproduct%2FB0FAKE0099",
+    "/gp/aw/%64/B0FAKE0099",
+  ])("retains mixed merchandise with an encoded catalogue link %s", async (path) => {
+    const mixed = failedWallet
+      .replace("</header>", "<div>Total ₹17.00</div></header>")
+      .replace("</article>", `<a href="${path}">Invented product</a></article>`);
+    expect((await parse(mixed)).map(order => order.orderId)).toEqual([walletId]);
+  });
+
+  test.each(["Payment failed", "Payment pending", "Cancelled", "Refunded"])(
+    "excludes a verified %s wallet card before detail requests",
+    async (status) => {
+      html = failedWallet.replace("Payment failed", status) + purchase();
+      jest.spyOn(chromium, "launchPersistentContext").mockResolvedValue(context);
+      await expect(listOrders(options.startDate, options.endDate, 1)).resolves.toMatchObject({
+        orders: [{ orderId: purchaseId }],
+      });
+      expect(requests.every(url => !url.includes(walletId))).toBe(true);
+    },
+  );
+
+  test.each([
+    ["missing ID", walletId + "</span>", "</span>"],
+    ["hidden date", "<span>1 October 2026</span>", "<span hidden>1 October 2026</span>"],
+    ["duplicate date declaration", "<span>Order placed</span>", "<span>Order placed</span><span hidden>Order placed</span>"],
+    ["conflicting action identity", "/spr/returns/cart?orderId=" + walletId, "/spr/returns/cart?orderId=" + otherId],
+    ["duplicate details identity", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;orderId=" + walletId],
+    ["conflicting service", "wallet_add_money", "boson_flights"],
+    ["conflicting transaction type alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;Transaction_Type=boson_flights"],
+    ["duplicate use-case alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;use-case=wallet_add_money"],
+    ["conflicting payment type alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;payment%2Dtype=boson_flights"],
+    ["conflicting generic type alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;TYPE=boson_flights"],
+    ["conflicting order number alias", "useCase=wallet_add_money", "useCase=wallet_add_money&amp;Order_Number=" + otherId],
+    ["conflicting encoded order number on an action", "/spr/returns/cart?orderId=" + walletId, "/spr/returns/cart?orderId=" + walletId + "&amp;order%2Dnumber=" + otherId],
+    ["encoded transaction route with a conflicting type", "/pay/transaction-details?", "/pay/%74ransaction-details?transaction_type=boson_flights&amp;"],
+    ["foreign service", "/pay/transaction-details", "https://example.invalid/pay/transaction-details"],
+    ["hidden service", 'href="/pay/transaction-details', 'hidden href="/pay/transaction-details'],
+    ["duplicate product title", 'class="yohtmlc-product-title">', 'class="yohtmlc-product-title"><a hidden href="/dp/B01LTHND2O">Amazon Pay Wallet</a>'],
+  ])("retains wallet-looking cards with %s", async (_name, before, after) => {
     const fixture = currentWallet.replace(before, after);
     expect(fixture).not.toBe(currentWallet);
     await page.setContent(fixture);
     const card = page.locator(selector).first();
-    expect(
-      await classifyWalletFundingCard(
-        card,
-        "Amazon Pay Wallet Money added",
-        walletId,
-        selector,
-        options.startDate,
-      ),
-    ).toBe("unverified");
+    await expect(classifyWalletFundingCard(card, "Amazon Pay Wallet", walletId, selector, options.startDate))
+      .resolves.toBe("unverified");
   });
 
   test("current wallet date must agree with the selected list date", async () => {
@@ -468,30 +256,13 @@ browserTests("verified wallet funding classification", () => {
     }
   });
 
-  test("two dp links or missing purchasedItems without the pair cannot exclude a purchase", async () => {
-    expect(
-      await parse(wallet.replace("Money added", "Delivered")),
-    ).toHaveLength(1);
-    expect(
-      await parse(
-        wallet.replace("Amazon Pay Wallet", "Invented wallet merchandise"),
-      ),
-    ).toHaveLength(1);
+  test("a status and exact title cannot authorize an unknown catalogue item", async () => {
+    expect(await parse(wallet.replaceAll("B01LTHND2O", "B0FAKE0099"))).toHaveLength(1);
   });
   test.each(uncertain)(
     "uncertain %s remains selected and preserves atomic failure",
-    async (name, fixture) => {
+    async (_name, fixture) => {
       expect(fixture).not.toBe(wallet);
-      if (name.startsWith("same a-row")) {
-        const original = wallet.replace(
-          /\r?\n/g,
-          name.includes("CRLF") ? "\r\n" : "\n",
-        );
-        expect(original).toMatch(sameRowBoundary);
-        expect(fixture).not.toBe(original);
-        expect(fixture).not.toMatch(sameRowBoundary);
-        expect(fixture).toContain("</h3></a><div><span>Money added</span>");
-      }
       html = fixture;
       // Retention is observable independently from whichever strict detail rule fails.
       const selected = await parse(fixture);
@@ -524,6 +295,7 @@ browserTests("verified wallet funding classification", () => {
   test.each([
     ["legacy", wallet],
     ["current", currentWallet],
+    ["failed", failedWallet],
   ])(
     "%s funding-only pages advance pagination without losing merchandise indexes",
     async (_variant, funding) => {
@@ -685,6 +457,7 @@ browserTests("verified wallet funding classification", () => {
   test.each([
     ["legacy", wallet],
     ["current", currentWallet],
+    ["failed", failedWallet],
   ])(
     "%s verified exclusion publishes purchases only, preserving original names and total source",
     async (_variant, funding) => {

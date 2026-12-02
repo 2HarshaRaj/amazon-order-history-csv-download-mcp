@@ -179,7 +179,9 @@ testBrowser("credit-card bill list proof with fully offline Chromium", () => {
         extract,
         close,
         write,
-        reportDiscovery,
+        reportFatal: async ({ discovery }) => {
+          if (discovery) await reportDiscovery(discovery);
+        },
       },
     );
     return { result, extract, close, write, reportDiscovery };

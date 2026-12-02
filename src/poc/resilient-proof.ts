@@ -30,8 +30,9 @@ export const GLOBAL_REASONS = [
 export type GlobalReason = (typeof GLOBAL_REASONS)[number];
 
 export class ResilientExportError extends Error {
-  constructor(readonly reason: GlobalReason) {
-    super(reason);
+  constructor(readonly reason: GlobalReason, options?: ErrorOptions) {
+    super(reason, options);
+    this.name = "ResilientExportError";
   }
 }
 
@@ -135,6 +136,7 @@ export async function withNavigationProof<T>(
   page: Page,
   allows: (url: URL) => boolean,
   operation: () => Promise<T>,
+  trace?: Pick<import("./failure-diagnostics").FailureDiagnostics, "navigation">,
 ): Promise<T> {
   let failure: GlobalReason | undefined;
   const reject = (reason: GlobalReason): void => {
@@ -142,26 +144,39 @@ export async function withNavigationProof<T>(
   };
   const check = (value: string): void => {
     const url = amazonUrl(value);
-    if (!url || (!isChallengeUrl(url) && !allows(url))) reject("ROUTE_UNSAFE");
+    if (!url || (!isChallengeUrl(url) && !allows(url))) {
+      trace?.navigation("rejected", value);
+      reject("ROUTE_UNSAFE");
+    }
     else if (isChallengeUrl(url) && !failure) reject("AUTHENTICATION_REQUIRED");
   };
   const main = (request: Request): boolean =>
     request.isNavigationRequest() && request.frame() === page.mainFrame();
   const request = (value: Request): void => {
-    if (main(value)) check(value.url());
+    if (main(value)) {
+      trace?.navigation("request", value.url());
+      check(value.url());
+    }
   };
   const response = (value: Response): void => {
     if (!main(value.request())) return;
+    trace?.navigation("response", value.url(), value.status());
     if ([401, 403].includes(value.status())) reject("AUTHENTICATION_REQUIRED");
     else if (value.status() >= 400) reject("SYSTEMIC_FAILURE");
   };
   const requestFailed = (value: Request): void => {
-    if (main(value) && !failure) reject("SYSTEMIC_FAILURE");
+    if (!main(value)) return;
+    trace?.navigation("failed", value.url());
+    if (!failure) reject("SYSTEMIC_FAILURE");
   };
   const committed = (frame: ReturnType<Page["mainFrame"]>): void => {
-    if (frame === page.mainFrame()) check(frame.url());
+    if (frame === page.mainFrame()) {
+      trace?.navigation("committed", frame.url());
+      check(frame.url());
+    }
   };
   const crashed = (): void => {
+    trace?.navigation("crash", page.url());
     reject("SYSTEMIC_FAILURE");
   };
   page.on("request", request);
@@ -169,14 +184,13 @@ export async function withNavigationProof<T>(
   page.on("requestfailed", requestFailed);
   page.on("framenavigated", committed);
   page.on("crash", crashed);
+  let result: T;
   try {
-    const result = await operation();
+    result = await operation();
     if (page.isClosed()) reject("SYSTEMIC_FAILURE");
     check(page.url());
-    if (failure) throw new ResilientExportError(failure);
-    return result;
   } catch (error) {
-    if (failure) throw new ResilientExportError(failure);
+    if (failure) throw new ResilientExportError(failure, { cause: error });
     throw error;
   } finally {
     page.off("request", request);
@@ -185,4 +199,6 @@ export async function withNavigationProof<T>(
     page.off("framenavigated", committed);
     page.off("crash", crashed);
   }
+  if (failure) throw new ResilientExportError(failure);
+  return result;
 }
