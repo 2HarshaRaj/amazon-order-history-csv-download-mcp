@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en-IN">
+<head>
+  <meta charset="utf-8">
+  <style>.a-offscreen { position: absolute; clip-path: inset(50%); }</style>
+</head>
+<body>
+  <h1>Order Details</h1>
+  <p>Order # <span>111-0000000-0000001</span></p>
+  <p>Order placed 3 September 2026</p>
+  <div id="od-subtotals">
+    <div class="a-row"><div>Item(s) Subtotal:</div><div>₹42.50</div></div>
+    <div class="a-row"><div>Marketplace Fee:</div><div>₹4.00</div></div>
+    <div class="a-row"><div>Promotion:</div><div>-₹1.50</div></div>
+    <div class="a-row"><div>Grand Total:</div><div>₹45.00</div></div>
+  </div>
+  <div data-component="orderCard">
+    <section data-component="shipments">
+      <div class="fictional-shipment-shell">
+        <section data-component="shipmentsLeftGrid">
+          <div data-component="shipmentStatus">Delivered</div>
+          <div data-component="purchasedItems">
+            <div class="a-fixed-left-grid">
+              <div data-component="itemImage"><a href="/gp/product/B000000501"><img alt="Invented pencil holder"></a></div>
+              <div data-component="itemTitle"><a href="/dp/B000000501">Invented pencil holder</a></div>
+              <div data-component="quantity" aria-label=""></div>
+              <div data-component="unitPrice">
+                <span class="a-offscreen">INR 42.50</span><span aria-hidden="true">₹42.50</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

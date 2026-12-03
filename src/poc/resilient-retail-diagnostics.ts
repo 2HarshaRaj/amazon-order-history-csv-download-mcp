@@ -4,6 +4,24 @@ import { ResilientExportError } from "./resilient-proof";
 export const MAX_RETAIL_ROWS = 100;
 export const MAX_RETAIL_REPRESENTATIONS = 8;
 export const MAX_RETAIL_TEXT = 200;
+export const MAX_RETAIL_ANCESTOR_DEPTH = 64;
+
+const scopeSelectors = z.enum([
+  "legacy-order-card",
+  "js-order-card",
+  "order-card-component",
+  "detail-summary",
+  "order-summary",
+  "payment-summary",
+  "payment-plan-summary",
+  "list-header",
+  "dialog",
+  "popover",
+  "shipments",
+  "shipments-left-grid",
+  "purchased-items",
+]);
+export type RetailScopeSelector = z.infer<typeof scopeSelectors>;
 
 const scopeReasons = z.enum([
   "RETAIL_CONTAINERS_MISSING",
@@ -71,6 +89,29 @@ export function retailRepresentation(
 }
 
 const count = z.int().min(0).max(MAX_RETAIL_ROWS).optional();
+const quantityEvidenceSchema = z.strictObject({
+  state: z.enum([
+    "absent",
+    "provably-empty",
+    "explicit-valid",
+    "present-unusable",
+  ]),
+  rootCount: z.int().min(0).max(MAX_RETAIL_ROWS),
+});
+export type RetailQuantityEvidence = z.infer<typeof quantityEvidenceSchema>;
+
+const ownershipSchema = z.strictObject({
+  selector: scopeSelectors,
+  relation: z.enum(["self", "ancestor"]),
+  depth: z.int().min(0).max(MAX_RETAIL_ANCESTOR_DEPTH),
+  component: z
+    .enum(["purchased-items", "shipments", "shipments-left-grid"])
+    .optional(),
+  wrapperCount: count,
+  shipmentCount: count,
+  gridCount: count,
+  identityConflict: z.boolean(),
+});
 const context = {
   rowIndex: z
     .int()
@@ -87,6 +128,7 @@ export const resilientRetailDiagnosticSchema = z.discriminatedUnion("stage", [
     stage: z.literal("retail-scope"),
     reason: scopeReasons,
     ...context,
+    ownership: ownershipSchema.optional(),
     expectedCount: count,
     expectedAsin: z
       .string()
@@ -112,6 +154,7 @@ export const resilientRetailDiagnosticSchema = z.discriminatedUnion("stage", [
     actual: z.array(representationSchema).max(MAX_RETAIL_REPRESENTATIONS),
     blockedCount: count,
     omitted: z.literal(true).optional(),
+    quantityEvidence: quantityEvidenceSchema.optional(),
   }),
 ]);
 export type ResilientRetailDiagnostic = z.infer<

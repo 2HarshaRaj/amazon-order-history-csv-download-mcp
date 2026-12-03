@@ -136,6 +136,13 @@ For resilient conventional retail, use one bounded snapshot of owned rows to
 emit quantity, current INR unit price and line total. Preserve row order and
 every credible row, including repeated ASINs and explicit zero. Only the
 recognized purchased-items layout supports the omitted badge convention.
+For the semantic order-card exception, bind current shipments and shipment
+grids to a proven conventional detail route, rendered identity and Grand Total.
+Check all ancestors and the full merchandise partition. A single bare, current
+quantity DIV in an owned shipment row can represent the omitted badge when
+bounded raw nodes and attributes prove the slot is blank. Hidden, alternate,
+contradictory and truncated declarations cannot establish omission. Keep scope
+boundary identifiers and quantity evidence states in the typed private report.
 Unverified owned quantity or price can yield `RETAIL_ITEM_FACTS_UNVERIFIED` only
 after complete discovery and authoritative detail identity, total and final
 navigation and health checks. Save protected pending evidence before advancing

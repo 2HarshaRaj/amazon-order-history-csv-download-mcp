@@ -4,6 +4,7 @@ import {
   readResilientRetailItems,
 } from "../../../src/poc/resilient-retail";
 import {
+  MAX_RETAIL_ANCESTOR_DEPTH,
   resilientRetailDiagnosticSchema,
   retailRepresentation,
 } from "../../../src/poc/resilient-retail-diagnostics";
@@ -18,6 +19,62 @@ test.each([
   " \u00a0Quantity = 1.000 units\u00a0 ",
 ])("reads %p as one explicitly evidenced unit", (value) => {
   expect(parseRetailQuantity(value)).toBe(1);
+});
+
+test("keeps scope diagnostics limited to fixed identifiers and bounded evidence", () => {
+  const scope = {
+    stage: "retail-scope",
+    reason: "RETAIL_FIELDS_UNOWNED",
+    ownership: {
+      selector: "order-card-component",
+      relation: "ancestor",
+      depth: 3,
+      component: "purchased-items",
+      wrapperCount: 2,
+      shipmentCount: 1,
+      gridCount: 1,
+      identityConflict: true,
+    },
+  };
+  expect(resilientRetailDiagnosticSchema.safeParse(scope).success).toBe(true);
+  for (const change of [
+    { selector: "[data-private]" },
+    { depth: MAX_RETAIL_ANCESTOR_DEPTH + 1 },
+    { wrapperCount: 101 },
+    { rawMarkup: "<div>Fictional</div>" },
+  ]) {
+    expect(
+      resilientRetailDiagnosticSchema.safeParse({
+        ...scope,
+        ownership: { ...scope.ownership, ...change },
+      }).success,
+    ).toBe(false);
+  }
+});
+
+test("rejects unsupported quantity evidence states and raw diagnostic data", () => {
+  const field = {
+    stage: "retail-field",
+    reason: "RETAIL_QUANTITY_FORMAT",
+    field: "quantity",
+    expected: "positive-integer",
+    asin: "B000000001",
+    actual: [],
+    quantityEvidence: { state: "present-unusable", rootCount: 2 },
+  };
+  expect(resilientRetailDiagnosticSchema.safeParse(field).success).toBe(true);
+  for (const change of [
+    { state: "unknown" },
+    { rootCount: 101 },
+    { inputValue: "Fictional" },
+  ]) {
+    expect(
+      resilientRetailDiagnosticSchema.safeParse({
+        ...field,
+        quantityEvidence: { ...field.quantityEvidence, ...change },
+      }).success,
+    ).toBe(false);
+  }
 });
 
 test("accepts the largest safe integer", () => {
