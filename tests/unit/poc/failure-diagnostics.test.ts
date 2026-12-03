@@ -302,25 +302,24 @@ describe("owner-local report store", () => {
   test.each([
     { stage: "items" },
     { reason: "PRIVATE_BOUNDARY_PAYLOAD" },
-    { stage: "retail-dom" },
+    { stage: "retail-field" },
     { rowIndex: -1 },
     { rowIndex: 100 },
     { rowIndex: 0.5 },
     { rowCount: 101 },
-    { itemCount: "1" },
-    { itemCount: Infinity },
-    { containerCount: 1 },
+    { matchCount: "1" },
+    { matchCount: Infinity },
+    { containerCount: 101 },
     { title: "PRIVATE_BOUNDARY_PAYLOAD" },
     { orderId: "111-0000000-0000001" },
     { rawError: { message: "PRIVATE_BOUNDARY_PAYLOAD" } },
   ])("rejects invalid resilient retail diagnostic metadata (%#)", async (invalid) => {
     const root = join(directory, "not-created");
     await expect(writeResilientRetailDiagnostic({
-      stage: "retail-comparison",
-      reason: "RETAIL_NAME_MISMATCH",
+      stage: "retail-scope",
+      reason: "RETAIL_TITLE_COUNT",
       rowIndex: 0,
       rowCount: 1,
-      itemCount: 1,
       ...invalid,
     }, root)).rejects.toThrow(/^Diagnostic report failed safety validation\.$/);
     expect(existsSync(root)).toBe(false);
@@ -328,11 +327,11 @@ describe("owner-local report store", () => {
 
   test("resilient retail diagnostics retain only fixed codes and boundary counts in the protected store", async () => {
     const diagnostic = {
-      stage: "retail-dom",
-      reason: "RETAIL_PRICE_COUNT",
+      stage: "retail-scope",
+      reason: "RETAIL_TITLE_COUNT",
       rowIndex: 99,
       rowCount: 100,
-      itemCount: 100,
+      expectedCount: 1,
       matchCount: 0,
     };
     await writeResilientRetailDiagnostic(diagnostic, directory);

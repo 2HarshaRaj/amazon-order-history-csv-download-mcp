@@ -20,13 +20,13 @@ import { z } from "zod/v4";
 import type { Page } from "playwright";
 import {
   captureExceptions, diagnosticRoute, fatalEvidenceSchema, type FatalEvidence, type FatalPhase,
-  type NavigationEvidence,
+  navigationSchema, type NavigationEvidence,
 } from "./fatal-evidence";
 import { resilientRetailDiagnosticSchema } from "./resilient-retail-diagnostics";
 import { discoveryDiagnosticSchema } from "./resilient-discovery-diagnostics";
 import { getDiscoveryDiagnostic } from "./resilient-discovery-diagnostics";
 import { getResilientRetailDiagnostic } from "./resilient-retail-diagnostics";
-import { ResilientExportError } from "./resilient-proof";
+import { ORDER_LOCAL_REASONS, ResilientExportError, type OrderLocalReason } from "./resilient-proof";
 
 export const DIAGNOSTIC_DIRECTORY = join(
   homedir(),
@@ -241,6 +241,12 @@ interface Reconciliation {
   differencePaise: number;
   tolerancePaise: number;
 }
+const pendingEvidenceSchema = z.strictObject({
+  reason: z.enum(ORDER_LOCAL_REASONS),
+  navigation: z.array(navigationSchema).max(24),
+  detailTotal: fatalEvidenceSchema.shape.detailTotal,
+});
+
 export interface FailureReport {
   schemaVersion: number;
   runId: string;
@@ -277,6 +283,7 @@ export interface FailureReport {
   timings: StageTiming[];
   truncated: boolean;
   fatal?: FatalEvidence;
+  pending?: z.infer<typeof pendingEvidenceSchema>;
   discovery?: z.infer<typeof discoveryDiagnosticSchema>;
   retail?: z.infer<typeof resilientRetailDiagnosticSchema>;
   evidenceOmitted?: boolean;
@@ -509,6 +516,7 @@ const failureReportSchema = z
       .max(MAX_EVENTS),
     truncated: z.boolean(),
     fatal: fatalEvidenceSchema.optional(),
+    pending: pendingEvidenceSchema.optional(),
     discovery: discoveryDiagnosticSchema.optional(),
     retail: resilientRetailDiagnosticSchema.optional(),
     evidenceOmitted: z.boolean().optional(),
@@ -635,6 +643,7 @@ export class FailureDiagnostics {
   private navigationEvents: NavigationEvidence[] = [];
   private detailTotal?: FatalEvidence["detailTotal"];
   private comparison?: FatalEvidence["comparison"];
+  private retail?: FailureReport["retail"];
 
   observePage(page: Page): void {
     this.observedPage = page;
@@ -651,6 +660,11 @@ export class FailureDiagnostics {
 
   compare(evidence: NonNullable<FatalEvidence["comparison"]>): void {
     this.comparison = evidence;
+  }
+
+  recordRetail(evidence: NonNullable<FailureReport["retail"]>): void {
+    this.retail = evidence;
+    this.lineIndex = evidence.rowIndex;
   }
 
   clearNavigation(): void {
@@ -757,6 +771,7 @@ export class FailureDiagnostics {
     this.reconciliation = undefined;
     this.detailTotal = undefined;
     this.comparison = undefined;
+    this.retail = undefined;
   }
   captureItems(items: ItemFacts[]): void {
     this.itemCount = items.length;
@@ -855,13 +870,13 @@ export class FailureDiagnostics {
       producerReason: error instanceof ResilientExportError ? error.reason : undefined,
     };
     const discovery = discoveryDiagnosticSchema.safeParse(getDiscoveryDiagnostic(error));
-    const retail = resilientRetailDiagnosticSchema.safeParse(
-      error instanceof ResilientExportError ? getResilientRetailDiagnostic(error) : undefined,
-    );
+    const retailEvidence = this.retail ??
+      (error instanceof ResilientExportError ? getResilientRetailDiagnostic(error) : undefined);
+    const retail = resilientRetailDiagnosticSchema.safeParse(retailEvidence);
     report.discovery = discovery.data;
     report.retail = retail.data;
     report.evidenceOmitted = (getDiscoveryDiagnostic(error) !== undefined && !discovery.success) ||
-      (error instanceof ResilientExportError && getResilientRetailDiagnostic(error) !== undefined && !retail.success) || undefined;
+      (retailEvidence !== undefined && !retail.success) || undefined;
     const page = this.observedPage;
     if (page && phase !== "output" && phase !== "shutdown") {
       try {
@@ -922,6 +937,20 @@ export class FailureDiagnostics {
     };
   }
 
+  pendingReport(reason: OrderLocalReason): FailureReport {
+    const error = reason === "RETAIL_ITEM_FACTS_UNVERIFIED"
+      ? new DiagnosticError("items", "ITEM_EXTRACTION_FAILED", reason)
+      : new DiagnosticError(this.stage, this.reason, reason);
+    const retail = resilientRetailDiagnosticSchema.safeParse(this.retail);
+    const pending = pendingEvidenceSchema.parse({
+      reason, navigation: this.navigationEvents, detailTotal: this.detailTotal,
+    });
+    return {
+      ...this.report(error), pending, retail: retail.data,
+      evidenceOmitted: this.retail !== undefined && !retail.success || undefined,
+    };
+  }
+
   report(error: unknown, authenticationRequired = false): FailureReport {
     const stage = error instanceof DiagnosticError ? error.stage : this.stage;
     const reason = authenticationRequired
@@ -958,7 +987,7 @@ export class FailureDiagnostics {
       extractionSource: this.extractionSource,
       orderTotalSource: this.orderTotalSource,
       reconciliation: this.reconciliation,
-      events: this.events,
+      events: [...this.events],
       timings: [
         ...this.timings,
         {

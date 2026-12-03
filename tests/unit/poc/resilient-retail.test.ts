@@ -1,132 +1,91 @@
 import type { Page } from "playwright";
-import type { Item } from "../../../src/core/types/item";
-import { ResilientExportError } from "../../../src/poc/resilient-proof";
-import { verifyResilientRetailItems } from "../../../src/poc/resilient-retail";
 import {
-  getResilientRetailDiagnostic,
-  type RetailComparisonReason,
+  parseRetailQuantity,
+  readResilientRetailItems,
+} from "../../../src/poc/resilient-retail";
+import {
+  resilientRetailDiagnosticSchema,
+  retailRepresentation,
 } from "../../../src/poc/resilient-retail-diagnostics";
 
-const row = {
-  name: "Invented item",
-  href: "/dp/B000000001",
-  quantity: 1,
-  values: ["₹9.25", "INR 9.25"],
-};
-const item = {
-  name: row.name,
-  asin: "B000000001",
-  quantity: 1,
-  unitPrice: { amount: 9.25, currency: "INR" },
-} as Item;
+test.each([
+  "1",
+  "Qty: 1",
+  "Quantity: 1",
+  "Qty 1",
+  "Quantity: 1.0",
+  "1 unit",
+  " \u00a0Quantity = 1.000 units\u00a0 ",
+])("reads %p as one explicitly evidenced unit", (value) => {
+  expect(parseRetailQuantity(value)).toBe(1);
+});
 
-function proofPage(proof: unknown): Page {
-  return {
-    evaluate: jest.fn().mockResolvedValue(proof),
-    url: () => "https://www.amazon.in/gp/your-account/order-details",
-  } as unknown as Page;
-}
-
-async function diagnostic(page: Page, items: Item[] = [item]) {
-  const error: unknown = await verifyResilientRetailItems(page, items).catch(
-    (failure: unknown) => failure,
+test("accepts the largest safe integer", () => {
+  expect(parseRetailQuantity("9007199254740991.00 units")).toBe(
+    Number.MAX_SAFE_INTEGER,
   );
-  if (!(error instanceof ResilientExportError))
-    throw new Error("Expected export failure");
-  expect(error.constructor).toBe(ResilientExportError);
-  expect(error.reason).toBe("SYSTEMIC_FAILURE");
-  expect(error.message).toBe("SYSTEMIC_FAILURE");
-  return getResilientRetailDiagnostic(error);
-}
-
-test("missing browser proof precedes missing extracted items", async () => {
-  await expect(diagnostic(proofPage(null), [])).resolves.toEqual({
-    stage: "retail-comparison",
-    reason: "RETAIL_PROOF_MISSING",
-  });
 });
 
-test("empty and mismatched item counts precede rejected rows", async () => {
-  const proof = proofPage([{ reason: "RETAIL_PRICE_COUNT" }, row]);
-  await expect(diagnostic(proof, [])).resolves.toEqual({
-    stage: "retail-comparison",
-    reason: "RETAIL_ITEMS_EMPTY",
-    itemCount: 0,
-    rowCount: 2,
-  });
-  await expect(diagnostic(proof)).resolves.toEqual({
-    stage: "retail-comparison",
-    reason: "RETAIL_ITEM_COUNT_MISMATCH",
-    itemCount: 1,
-    rowCount: 2,
-  });
+test.each([
+  "",
+  "1.1",
+  "1.00001",
+  "0",
+  "-1",
+  "9007199254740992",
+  "1–2",
+  "1/2",
+  "pack of 2",
+  "2 x 1",
+  "Qty: 1 Qty: 2",
+  "1 bottle 200ml",
+  "Quantity: 1e2",
+  "Item 2",
+  "Qty123",
+])("rejects ambiguous or invalid quantity %p", (value) => {
+  expect(parseRetailQuantity(value)).toBeUndefined();
 });
 
-test("the diagnostic omits an out-of-range extracted count", async () => {
-  const result = await diagnostic(
-    proofPage([row]),
-    Array<Item>(101).fill(item),
-  );
-  expect(JSON.parse(JSON.stringify(result))).toEqual({
-    stage: "retail-comparison",
-    reason: "RETAIL_ITEM_COUNT_MISMATCH",
-    rowCount: 1,
-  });
-});
-
-const comparisons: [RetailComparisonReason, typeof row | null][] = [
-  ["RETAIL_ROW_INVALID", null],
-  [
-    "RETAIL_PRODUCT_URL_UNSAFE",
-    { ...row, href: "https://example.invalid/dp/B000000001" },
-  ],
-  ["RETAIL_PRODUCT_PATH_INVALID", { ...row, href: "/gp/aw/d/B000000001" }],
-  ["RETAIL_ASIN_MISMATCH", { ...row, href: "/dp/B000000002" }],
-  ["RETAIL_NAME_MISMATCH", { ...row, name: "Different invented product" }],
-  ["RETAIL_QUANTITY_UNSAFE", { ...row, quantity: Number.MAX_SAFE_INTEGER + 1 }],
-  ["RETAIL_QUANTITY_MISMATCH", { ...row, quantity: 2 }],
-  ["RETAIL_PRICE_MISMATCH", { ...row, values: ["₹9.25", "INR 9.26"] }],
-  ["RETAIL_PRICE_MISMATCH", { ...row, values: ["₹,,,"] }],
-];
-test.each(comparisons)(
-  "%s reports the failed comparison and zero-based row",
-  async (reason, invalid) => {
-    await expect(
-      diagnostic(proofPage([row, invalid]), [item, item]),
-    ).resolves.toEqual({
-      stage: "retail-comparison",
-      reason,
-      rowIndex: 1,
-      rowCount: 2,
-      itemCount: 2,
-    });
-  },
-);
-
-test("an earlier comparison wins over a later DOM rejection and later comparisons", async () => {
-  await expect(
-    diagnostic(
-      proofPage([
-        { ...row, name: "Different", quantity: 2 },
-        { reason: "RETAIL_TITLE_COUNT" },
-      ]),
-      [item, item],
-    ),
-  ).resolves.toMatchObject({ reason: "RETAIL_NAME_MISMATCH", rowIndex: 0 });
-});
-
-test("an unexpected browser error is passed through without fabricated evidence", async () => {
+test("propagates the original browser exception", async () => {
   const failure = new Error("Synthetic browser failure");
-  const page = proofPage(null);
-  jest.mocked(page.evaluate).mockRejectedValue(failure);
-  await expect(verifyResilientRetailItems(page, [item])).rejects.toBe(failure);
+  const page = {
+    evaluate: jest.fn().mockRejectedValue(failure),
+  } as unknown as Page;
+  await expect(readResilientRetailItems(page)).rejects.toBe(failure);
 });
 
-test("an unexpected Node error is passed through without fabricated evidence", async () => {
-  const failure = new Error("Synthetic comparison failure");
-  const page = proofPage([row]);
-  page.url = () => {
-    throw failure;
-  };
-  await expect(verifyResilientRetailItems(page, [item])).rejects.toBe(failure);
+test.each([
+  "Qty: https://example.invalid/?token=fictional",
+  "Qty: person@example.invalid",
+  "Qty: 999-555-0100",
+  "Qty: 9995550100",
+  "Qty: +91 999 555 0100",
+  "Qty: 9999 0000 1111 2222",
+  "Qty: card number 9999000011112222",
+  "Qty: password=fictional",
+  "Qty: 1 <span>secret</span>",
+])("omits unsafe diagnostic representations", (value) => {
+  expect(retailRepresentation(value, undefined)).toEqual({ omitted: true });
+});
+
+test("retains safe actual representations, parsed values and truncation", () => {
+  expect(retailRepresentation("INR 9.26", 926)).toMatchObject({
+    excerpt: "INR 9.26",
+    value: 926,
+  });
+  const excerpt = retailRepresentation("Qty: " + "+".repeat(80), undefined);
+  expect(excerpt).toMatchObject({ truncated: true });
+  expect(excerpt.excerpt?.length).toBeLessThanOrEqual(64);
+  expect(
+    resilientRetailDiagnosticSchema.safeParse({
+      stage: "retail-field",
+      reason: "RETAIL_QUANTITY_FORMAT",
+      rowIndex: 0,
+      rowCount: 1,
+      asin: "B000000001",
+      field: "quantity",
+      expected: "positive-integer",
+      actual: [excerpt],
+    }).success,
+  ).toBe(true);
 });

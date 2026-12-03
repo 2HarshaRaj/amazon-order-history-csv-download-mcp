@@ -16,7 +16,7 @@ import { OrderHeader } from "../core/types/order";
 import { DiagnosticError, FailureDiagnostics } from "./failure-diagnostics";
 import { extractDetailOrderTotal, extractHeaderOrderTotal } from "./order-total";
 import { discoverNowLink, extractNowOrder } from "./amazon-now";
-import { rejectConflictingDetailIdentity, verifyResilientRetailItems } from "./resilient-retail";
+import { readResilientRetailItems, rejectConflictingDetailIdentity, RetailItemFactsError } from "./resilient-retail";
 import { advanceList, type Cursor, inspectListCursor, isHfcUrl, listCursor, readCardEvidence, readPageEvidence } from "./resilient-discovery";
 import { attachDiscoveryDiagnostic, discoveryFailure, enrichDiscoveryDiagnostic, type DiscoveryDiagnostic, type DiscoveryRejection } from "./resilient-discovery-diagnostics";
 import { amazonUrl, type CoveredExclusion, currentAmazonDate, type DiscoveryCoverage, discoveryFilterForWindow, hasOrderIdentity, isChallengeUrl, MAX_RESILIENT_ORDERS, MAX_RESILIENT_PAGES, ResilientExportError, UnresolvedOrderError, withNavigationProof } from "./resilient-proof";
@@ -32,6 +32,8 @@ const DOMAIN = "amazon.in";
 const CURRENCY = "INR";
 export const BROWSER_DATA_DIR = join(homedir(), ".amazon-order-history-poc", "browser-data");
 const ORDER_CARD_SELECTOR = ".js-order-card, .order-card, [class*=\"order-card\"]";
+const RESILIENT_AUTH_SELECTOR =
+  "#signInSubmit,#ap_email,#ap_password,#auth-mfa-otpcode,#captchacharacters,form[action*=validateCaptcha]";
 const MAX_PAGES = 20;
 
 let browserContext: BrowserContext | null = null;
@@ -355,9 +357,8 @@ async function requireResilientAuthentication(targetPage: Page, trace?: FailureD
   trace?.at("browser", "AUTHENTICATION_REQUIRED");
   const url = amazonUrl(targetPage.url());
   if (!url) throw new ResilientExportError("ROUTE_UNSAFE");
-  if (isChallengeUrl(url) || await targetPage.locator(
-    "#signInSubmit,#ap_email,#ap_password,#auth-mfa-otpcode,#captchacharacters,form[action*=validateCaptcha]",
-  ).count()) throw new AuthenticationRequiredError();
+  if (isChallengeUrl(url) || await targetPage.locator(RESILIENT_AUTH_SELECTOR).count())
+    throw new AuthenticationRequiredError();
 }
 
 function directHeader(orderId: string): OrderHeader {
@@ -1199,6 +1200,7 @@ export async function extractOrderItems(
   listedOrder?: ListedOrder,
   trace?: FailureDiagnostics,
   resilient = false,
+  requireStableDocument?: () => void,
 ) {
   const targetPage = await getPage(trace);
   const authenticate = async (target: Page): Promise<void> => {
@@ -1228,6 +1230,7 @@ export async function extractOrderItems(
     waitUntil: "domcontentloaded",
     timeout: 15000,
   });
+  requireStableDocument?.();
   await authenticate(targetPage);
   trace?.at("detail", "DETAIL_ORDER_MISMATCH");
   if (resilient) await rejectConflictingDetailIdentity(targetPage, orderId, trace);
@@ -1271,7 +1274,41 @@ export async function extractOrderItems(
   }
   trace?.provenance("order-detail");
   trace?.at("items", "ITEM_EXTRACTION_FAILED");
-  let items = resilient ? (await extractDataComponentItems(targetPage, header, CURRENCY, diagnostics)) ?? [] : await extractItems(targetPage, header, diagnostics).catch((error: unknown) => {
+  if (resilient) {
+    try {
+      const items = await readResilientRetailItems(targetPage, trace);
+      return {
+        orderId,
+        orderTotal: safeMoney(detailOrderTotal),
+        orderTotalSource: "order-detail-grand-total" as const,
+        extractionSource: "order-detail",
+        itemCount: items.length,
+        adjustments,
+        items,
+      };
+    } catch (error) {
+      if (!(error instanceof RetailItemFactsError)) throw error;
+      // A cancellation with incomplete facts cannot qualify as ordinary retail.
+      if (!listedOrder || listedOrder.status === "cancelled" || !detailOrderTotal)
+        throw new ResilientExportError("SYSTEMIC_FAILURE", { cause: error });
+      await authenticate(targetPage);
+      trace?.at("detail", "DETAIL_TOTAL_READ_FAILED");
+      trace?.grandTotal({ expectedTotalPaise: Math.round(detailOrderTotal.amount * 100) });
+      const finalTotal = await extractDetailOrderTotal(targetPage, orderId, false, trace);
+      trace?.at("detail", "DETAIL_ORDER_MISMATCH");
+      await rejectConflictingDetailIdentity(targetPage, orderId, trace);
+      const health = await targetPage.evaluate(({ documentTime, authSelector }) => ({
+        sameDocument: document.body !== null && document.readyState !== "loading" &&
+          performance.timeOrigin === documentTime,
+        authRequired: !!document.querySelector(authSelector),
+      }), { documentTime: error.documentTime, authSelector: RESILIENT_AUTH_SELECTOR });
+      if (health.authRequired) throw new AuthenticationRequiredError();
+      if (!health.sameDocument || finalTotal?.amount !== detailOrderTotal.amount)
+        throw new ResilientExportError("SYSTEMIC_FAILURE", { cause: error });
+      throw error;
+    }
+  }
+  let items = await extractItems(targetPage, header, diagnostics).catch((error: unknown) => {
     trace?.noteFailure("items", "ITEM_EXTRACTION_FAILED", error);
     return [];
   });
@@ -1284,7 +1321,6 @@ export async function extractOrderItems(
       itemTotal: item.totalPrice,
     })),
   );
-  if (resilient) await verifyResilientRetailItems(targetPage, items, trace);
   if (!items.length) trace?.note("items", "ITEMS_EMPTY");
   let source = "order-detail";
 
@@ -1319,7 +1355,6 @@ export async function extractOrderItems(
         timeout: 2000,
       })
       .catch((error: unknown) => {
-        if (resilient && (!(error instanceof Error) || error.name !== "TimeoutError")) throw error;
         trace?.noteFailure("invoice", "INVOICE_SELECTOR_MISSING", error);
       });
     trace?.at("invoice", "INVOICE_EXTRACTION_FAILED");
@@ -1329,7 +1364,6 @@ export async function extractOrderItems(
       CURRENCY,
       diagnostics,
     ).catch((error: unknown) => {
-      if (resilient) throw error;
       trace?.noteFailure("invoice", "INVOICE_EXTRACTION_FAILED", error);
       return null;
     });
@@ -1430,8 +1464,18 @@ export async function extractResilientOrder(
     }, trace);
     throw new UnresolvedOrderError("NOW_CANCELLATION_UNSUPPORTED");
   }
-  return withNavigationProof(target, allows, () =>
-    extractOrderItems(id, trace.itemDiagnostics, summary, trace, true), trace);
+  const detail = await withNavigationProof(target, allows, async (requireStableDocument) => {
+    try {
+      return await extractOrderItems(id, trace.itemDiagnostics, summary, trace, true, requireStableDocument);
+    } catch (error) {
+      if (!(error instanceof RetailItemFactsError) || summary.nowDetailUrl !== undefined) throw error;
+      // Return to the guard so final route, closure and observed failures veto
+      // locality before the order can become a pending envelope outcome.
+      return null;
+    }
+  }, trace);
+  if (detail === null) throw new UnresolvedOrderError("RETAIL_ITEM_FACTS_UNVERIFIED");
+  return detail;
 }
 
 const tools: Tool[] = [

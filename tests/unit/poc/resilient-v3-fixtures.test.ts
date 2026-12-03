@@ -23,7 +23,7 @@ function validate(result: ResilientResult): ResilientResult {
   });
 }
 
-test.each(["complete-empty", "complete-bill-only", "partial-mixed"])(
+test.each(["complete-empty", "complete-bill-only", "partial-mixed", "partial-retail-mixed"])(
   "accepts the synthetic v3 compatibility envelope %s",
   (name) => {
     const result = fixture(name);
@@ -99,6 +99,11 @@ test.each([
     (v: ResilientResult) => {
       v.coverage.outsideWindowCount = 0;
     },
+  ],
+  [
+    "monetary facts on a retail unresolved outcome",
+    "partial-retail-mixed",
+    (v: ResilientResult) => Reflect.set(v.outcomes[1], "orderTotal", 10),
   ],
   [
     "bill count aliased to another key",
