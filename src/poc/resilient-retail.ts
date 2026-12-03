@@ -29,7 +29,7 @@ export async function rejectConflictingDetailIdentity(
   page: Page,
   orderId: string,
   trace?: FailureDiagnostics,
-): Promise<{ documentTime: number; renderedIdentity: boolean }> {
+): Promise<{ documentTime: number }> {
   const conflict = await page.evaluate(
     ({ expected, labelPattern }) => {
       if (document.body.getElementsByTagName("*").length > 12000) return {};
@@ -56,31 +56,41 @@ export async function rejectConflictingDetailIdentity(
             : NodeFilter.FILTER_ACCEPT,
       );
       const text: string[] = [];
+      const inlineText: string[] = [];
+      const blockParents = new Map<Element, Element>();
+      let previousBlock: Element | undefined;
       let textLength = 0;
       let visited = 0;
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         if (++visited > 24000) return {};
-        if (node.nodeType !== Node.TEXT_NODE) continue;
-        const value = node.nodeValue ?? "";
+        if (!(node instanceof Text) || !node.parentElement) continue;
+        const value = node.data;
         textLength += value.length;
         if (textLength > 240000) return {};
         text.push(value);
+        const parent = node.parentElement;
+        let block = blockParents.get(parent);
+        if (!block) {
+          block = parent;
+          while (
+            block.parentElement &&
+            /^(?:inline|contents)/.test(getComputedStyle(block).display)
+          )
+            block = block.parentElement;
+          blockParents.set(parent, block);
+        }
+        if (previousBlock !== block) inlineText.push(" ");
+        inlineText.push(value);
+        previousBlock = block;
       }
       const idLabel = new RegExp(labelPattern, "gi");
-      const mismatch = Array.from(text.join(" ").matchAll(idLabel)).find(
-        (match) => match[1] !== expected,
-      );
-      const visible = document.body.innerText;
+      // The raw scan retains concealed declarations and supports inline splits.
+      const mismatch = [text.join(" "), inlineText.join("")]
+        .flatMap((value) => Array.from(value.matchAll(idLabel)))
+        .find((match) => match[1] !== expected);
       return mismatch
         ? { actual: mismatch[1] }
-        : {
-            documentTime: performance.timeOrigin,
-            renderedIdentity:
-              visible.length <= 24000 &&
-              Array.from(visible.matchAll(idLabel)).some(
-                (match) => match[1] === expected,
-              ),
-          };
+        : { documentTime: performance.timeOrigin };
     },
     { expected: orderId, labelPattern: DETAIL_ID_LABEL.source },
   );
@@ -92,10 +102,7 @@ export async function rejectConflictingDetailIdentity(
     });
     throw new ResilientExportError("ROUTE_UNSAFE");
   }
-  return {
-    documentTime: conflict.documentTime,
-    renderedIdentity: conflict.renderedIdentity,
-  };
+  return { documentTime: conflict.documentTime };
 }
 
 type Representations = {
@@ -132,7 +139,6 @@ type ScopeFailure = {
 type RetailDetailProof = {
   orderId: string;
   documentTime: number;
-  renderedIdentity: boolean;
   total: Money;
 };
 type RetailSnapshot =
@@ -202,7 +208,6 @@ export async function readResilientRetailItems(
   const verifiedDetail =
     detailProof &&
     detailUrl &&
-    detailProof.renderedIdentity &&
     hasVerifiedDetailTotal(page, detailProof.orderId, detailProof.total) &&
     ["/gp/your-account/order-details", "/your-orders/order-details"].includes(
       detailUrl.pathname,
@@ -255,6 +260,18 @@ export async function readResilientRetailItems(
       const titleSelector = '[data-component="itemTitle"]';
       const quantitySelector =
         '[data-component="quantity"], .od-item-view-qty, input[name="quantity" i]';
+      const quantityAttributes = "[data-quantity],[data-qty]";
+      const quantityControls =
+        'input,select,textarea,button,output,[role="spinbutton"]';
+      const isAlternateQuantity = (element: Element): boolean => {
+        if (element.matches(quantityAttributes)) return true;
+        if (!element.matches(quantityControls)) return false;
+        return ["name", "aria-label"].some((attribute) =>
+          /^(?:qty|quantity)$/i.test(
+            element.getAttribute(attribute)?.trim() ?? "",
+          ),
+        );
+      };
       const unitSelector = '[data-component="unitPrice"]';
       const lineSelector =
         '[data-component="lineTotal"], [data-component="itemTotal"]';
@@ -322,19 +339,29 @@ export async function readResilientRetailItems(
         }
         return true;
       };
-      const renderedText = (node: Text): boolean => {
+      const renderedText = (
+        node: Text,
+        identitySlice?: { start: number; end: number },
+      ): boolean => {
         const parent = node.parentElement;
         if (!parent || /^rgba\(.+,\s*0\)$/.test(style(parent).color))
           return false;
         const range = document.createRange();
         range.selectNodeContents(node);
+        if (identitySlice) {
+          range.setStart(node, identitySlice.start);
+          range.setEnd(node, identitySlice.end);
+        }
         let { top, right, bottom, left } = range.getBoundingClientRect();
+        const original = { top, right, bottom, left };
+        let fixed = false;
         for (
           let el: Element | null = parent;
           el && el !== document.body;
           el = el.parentElement
         ) {
           const css = style(el);
+          fixed ||= css.position === "fixed";
           if (
             !["clip", "hidden"].includes(css.overflowX) &&
             !["clip", "hidden"].includes(css.overflowY)
@@ -350,7 +377,120 @@ export async function readResilientRetailItems(
             bottom = Math.min(bottom, rect.bottom);
           }
         }
+        if (identitySlice) {
+          // Identity must be visible in full. Ordinary scrollable page content
+          // can be below the viewport, unlike fixed content outside the window.
+          return (
+            right > left &&
+            bottom > top &&
+            left === original.left &&
+            top === original.top &&
+            right === original.right &&
+            bottom === original.bottom &&
+            (fixed
+              ? left >= 0 &&
+                top >= 0 &&
+                right <= innerWidth &&
+                bottom <= innerHeight
+              : left + scrollX >= 0 && top + scrollY >= 0)
+          );
+        }
         return right > left && bottom > top;
+      };
+
+      const detailIdentity = (
+        expected: string,
+      ): {
+        owners: Set<Element | null>;
+        conflict: boolean;
+      } => {
+        const owners = new Set<Element | null>();
+        const boundary = [
+          ...blockedBoundaries.map(([, selector]) => selector),
+          shipment,
+          shipmentGrid,
+          region,
+          ".a-offscreen",
+          '[aria-hidden="true" i]',
+        ].join(",");
+        const ownerSelector = cardSelector + ",[data-order-id]";
+        const label = new RegExp(labelPattern + "(?![A-Z0-9-])", "gi");
+        type Fragment = { node: Text; offset: number; length: number };
+        let fragments: Fragment[] = [];
+        let stream = "";
+        let flow: Element | undefined;
+        let owner: Element | null = null;
+        let conflict = false;
+        let labels = 0;
+        const finish = (): void => {
+          for (const match of stream.matchAll(label)) {
+            if (++labels > rowLimit) break;
+            if (match[1] !== expected) {
+              conflict = true;
+              continue;
+            }
+            const start = match.index ?? 0;
+            const end = start + match[0].length;
+            const visible = fragments.every(({ node, offset, length }) => {
+              const from = Math.max(start - offset, 0);
+              const to = Math.min(end - offset, length);
+              if (from >= to || !node.data.slice(from, to).trim()) return true;
+              const parent = node.parentElement;
+              return (
+                !!parent &&
+                !parent.closest(boundary) &&
+                current(parent, "scope") &&
+                current(parent, "visual") &&
+                renderedText(node, { start: from, end: to })
+              );
+            });
+            if (visible) owners.add(owner);
+          }
+          fragments = [];
+          stream = "";
+        };
+        const walker = evidenceWalker(document.body);
+        let visited = 0;
+        let textLength = 0;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (++visited > 24000 || labels > rowLimit)
+            return { owners: new Set(), conflict };
+          if (!(node instanceof Text) || !node.parentElement) {
+            if (
+              node instanceof Element &&
+              node.hasAttribute("data-order-id") &&
+              node.getAttribute("data-order-id") !== expected
+            )
+              conflict = true;
+            if (
+              node instanceof HTMLBRElement ||
+              (stream &&
+                node instanceof Element &&
+                !/^(?:inline|contents)/.test(style(node).display))
+            )
+              finish();
+            continue;
+          }
+          const value = node.data;
+          textLength += value.length;
+          if (textLength > 240000) return { owners: new Set(), conflict };
+          const parent = node.parentElement;
+          let block = parent;
+          while (
+            block.parentElement &&
+            /^(?:inline|contents)/.test(style(block).display)
+          )
+            block = block.parentElement;
+          const textOwner = parent.closest(ownerSelector);
+          if (flow !== block || owner !== textOwner) finish();
+          flow = block;
+          owner = textOwner;
+          fragments.push({ node, offset: stream.length, length: value.length });
+          stream += value;
+        }
+        finish();
+        if (labels > rowLimit) owners.clear();
+        return { owners, conflict };
       };
 
       const containers = Array.from(document.querySelectorAll(region));
@@ -366,23 +506,12 @@ export async function readResilientRetailItems(
       const rows: Element[] = [];
       const rowOwners = new Set<Element>();
       const shipmentRows = new Set<Element>();
-      const visible = verifiedDetail ? document.body.innerText : "";
-      const identities =
-        visible.length <= 24000
-          ? Array.from(
-              visible.matchAll(new RegExp(labelPattern, "gi")),
-              (match) => match[1],
-            )
-          : [];
-      const renderedConflict = identities.some(
-        (id) => id !== verifiedDetail?.orderId,
-      );
-      const provenDetail =
+      const sameDetail =
         verifiedDetail?.documentTime === performance.timeOrigin &&
-        verifiedDetail.url === location.href &&
-        identities.includes(verifiedDetail.orderId)
+        verifiedDetail.url === location.href
           ? verifiedDetail
           : undefined;
+      const identity = sameDetail && detailIdentity(sameDetail.orderId);
       const shipmentScopes = Array.from(document.querySelectorAll(shipment));
       const shipmentGrids = Array.from(document.querySelectorAll(shipmentGrid));
       const cards = Array.from(document.querySelectorAll(cardSelector));
@@ -438,7 +567,8 @@ export async function readResilientRetailItems(
             return { ...scope, reason: "RETAIL_SCOPE_LIMIT" };
           ancestors.push(node);
         }
-        const conflict = renderedConflict || ancestors.some(identityConflict);
+        const conflict =
+          identity?.conflict === true || ancestors.some(identityConflict);
         const blockedDepth = ancestors.findIndex(
           (node) => blockedBoundary(node) !== undefined,
         );
@@ -458,7 +588,9 @@ export async function readResilientRetailItems(
         const [grid] = gridsOnPath;
         const [section] = shipmentsOnPath;
         const ownedShipment =
-          !!provenDetail &&
+          !!identity &&
+          (identity.owners.has(null) ||
+            ancestors.some((node) => identity.owners.has(node))) &&
           !conflict &&
           gridsOnPath.length === 1 &&
           shipmentsOnPath.length === 1 &&
@@ -653,7 +785,8 @@ export async function readResilientRetailItems(
         let roleConflict = false;
         const quantityRole = role === quantitySelector;
         const alternateQuantity =
-          "input,select,textarea,button,script,style,template,noscript,[role],[aria-labelledby],[aria-describedby],[aria-valuenow],[aria-valuetext],[title],[value],[data-quantity],[data-qty]";
+          "input,select,textarea,button,script,style,template,noscript,[role],[aria-labelledby],[aria-describedby],[aria-valuenow],[aria-valuetext],[title],[value]," +
+          quantityAttributes;
         const keep = (raw: string): void => {
           if (raw.length > rawTextLimit) {
             omitted = true;
@@ -811,15 +944,39 @@ export async function readResilientRetailItems(
         );
       };
       const quantitySnapshot = (row: Element): RetailRow["quantity"] => {
-        const roots = Array.from(row.querySelectorAll(quantitySelector));
-        const templates = Array.from(row.querySelectorAll("template"));
-        let inertRoots = 0;
+        const roots: Element[] = [];
+        const templates: HTMLTemplateElement[] = [];
+        let declarationCount = 0;
+        let blocked = 0;
+        const inspect = (element: Element, inert: boolean): void => {
+          if (element instanceof HTMLTemplateElement) templates.push(element);
+          const primary = element.matches(quantitySelector);
+          const alternate = isAlternateQuantity(element);
+          if (!primary && !alternate) return;
+          declarationCount++;
+          if (alternate || inert) blocked++;
+          if (primary && !inert && roots.length < valueLimit)
+            roots.push(element);
+        };
         let visited = 0;
+        const walker = document.createTreeWalker(row, NodeFilter.SHOW_ELEMENT);
+        inspect(row, false);
+        for (
+          let element = walker.nextNode();
+          element;
+          element = walker.nextNode()
+        ) {
+          if (++visited > 24000 || declarationCount > valueLimit) break;
+          inspect(element as Element, false);
+        }
         // Template content is outside ordinary selector traversal. It cannot
         // supply quantity, but any declaration prevents applying omission.
+        let templateNodes = 0;
         for (
           let index = 0;
-          index < templates.length && index < valueLimit;
+          index < templates.length &&
+          index < valueLimit &&
+          declarationCount <= valueLimit;
           index++
         ) {
           const walker = document.createTreeWalker(
@@ -827,27 +984,34 @@ export async function readResilientRetailItems(
             NodeFilter.SHOW_ELEMENT,
           );
           for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-            if (++visited > rowLimit || templates.length > valueLimit) break;
-            if (node instanceof HTMLTemplateElement) templates.push(node);
-            if ((node as Element).matches(quantitySelector)) inertRoots++;
+            if (
+              ++templateNodes > rowLimit ||
+              templates.length > valueLimit ||
+              declarationCount > valueLimit
+            )
+              break;
+            inspect(node as Element, true);
           }
-          if (visited > rowLimit) break;
+          if (templateNodes > rowLimit) break;
         }
-        const incomplete = templates.length > valueLimit || visited > rowLimit;
-        if (!roots.length && !inertRoots && !incomplete) return null;
+        const incomplete =
+          visited > 24000 ||
+          declarationCount > valueLimit ||
+          templates.length > valueLimit ||
+          templateNodes > rowLimit;
+        if (!declarationCount && !incomplete) return null;
         const representations = collect(roots, quantitySelector);
         representations.blocked = Math.min(
-          representations.blocked + inertRoots,
+          representations.blocked + blocked,
           rowLimit,
         );
-        representations.omitted ||=
-          incomplete || roots.length + inertRoots > valueLimit;
+        representations.omitted ||= incomplete;
         return {
-          rootCount: Math.min(roots.length + inertRoots, rowLimit),
+          rootCount: Math.min(declarationCount, rowLimit),
           emptyPlaceholder:
             shipmentRows.has(row) &&
             roots.length === 1 &&
-            inertRoots === 0 &&
+            blocked === 0 &&
             !incomplete &&
             emptyQuantityPlaceholder(roots[0]),
           representations,

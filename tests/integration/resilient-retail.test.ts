@@ -99,7 +99,7 @@ testBrowser("resilient retail reader in offline Chromium", () => {
         container(row(title() + unit())) + '</div></div></section>');
       const documentTime = await page.evaluate(() => performance.timeOrigin);
       await expect(readResilientRetailItems(page, undefined, {
-        orderId, documentTime, renderedIdentity: true,
+        orderId, documentTime,
         total: { amount: 9.25, currency: "INR", currencySymbol: "₹", formatted: "₹9.25" },
       })).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
     } finally {

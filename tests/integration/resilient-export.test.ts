@@ -1315,6 +1315,101 @@ testBrowser("resilient producer with offline Chromium", () => {
     orderId: id(n), orderDate: "2026-09-03",
     status: "unresolved", scope: "order", reason: "RETAIL_ITEM_FACTS_UNVERIFIED",
   });
+  const shipmentIdentity = '<p>Order # <span>' + id(1) + '</span></p>';
+
+  test.each([
+    ["opacity-zero", '<div style="opacity:0">' + shipmentIdentity + '</div>'],
+    ["hidden", '<div hidden>' + shipmentIdentity + '</div>'],
+    ["accessibility-hidden", '<div aria-hidden="true">' + shipmentIdentity + '</div>'],
+    ["clipped", '<div style="width:0; height:0; overflow:hidden">' + shipmentIdentity + '</div>'],
+    ["off the visible page", '<div style="position:absolute; left:-9000px">' + shipmentIdentity + '</div>'],
+    ["only the label visible", '<p>Order # <span aria-hidden="true">' + id(1) + '</span></p>'],
+    ["overlay", '<aside class="a-popover">' + shipmentIdentity + '</aside>'],
+    ["historical", '<p><s>Order # ' + id(1) + '</s></p>'],
+    ["competing identity owner", '<div data-order-id="' + id(1) + '">' + shipmentIdentity + '</div>'],
+  ])("review identity proof rejects a matching identity in %s content", async (_name, identity) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace(shipmentIdentity, identity) };
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(testRun.reportPending).not.toHaveBeenCalled();
+    expect(testRun.fatalReports[0].retail).toMatchObject({
+      ownership: { selector: "order-card-component", identityConflict: false },
+    });
+  });
+
+  test.each([
+    '<header><span>Order</span> <span>ID</span><b>: </b><strong>' + id(1) + '</strong></header>',
+    '<div><span>Or</span><b>der # </b><span>' + id(1).slice(0, 4) + '</span><em>' + id(1).slice(4) + '</em></div>',
+  ])("review identity proof accepts a legitimate inline label %#", async (identity) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace(shipmentIdentity, identity) };
+    expect((await run().promise).outcomes).toMatchObject([{ status: "verified", order: { orderTotal: 45 } }]);
+  });
+
+  test.each([
+    '<div hidden>Order # ' + id(17) + '</div>',
+    '<div aria-hidden="true"><span>Order # </span><b>' + id(17).slice(0, 4) + '</b><em>' + id(17).slice(4) + '</em></div>',
+    '<div hidden data-order-id="' + id(17) + '"></div>',
+  ])("review identity proof preserves rejection of a concealed conflict %#", async (conflict) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace(shipmentIdentity, shipmentIdentity + conflict) };
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "ROUTE_UNSAFE" });
+    expect(testRun.write).not.toHaveBeenCalled();
+  });
+
+  test("review identity proof still requires visibility after the initial detail check", async () => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html: shipmentDetail };
+    const page = await context.newPage();
+    const original = page.evaluate.bind(page);
+    jest.spyOn(page, "evaluate").mockImplementation(async (fn, argument) => {
+      const result = await original(fn, argument);
+      if (result && typeof result === "object" && "documentTime" in result && !("rows" in result)) {
+        await original(() => document.querySelector("p")?.setAttribute("aria-hidden", "true"));
+      }
+      return result;
+    });
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(testRun.write).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["blank badge and hidden sibling attribute", blankQuantity + '<span data-qty="2" hidden></span>', ""],
+    ["absent badge and visible sibling attribute", '<span data-quantity="2"></span>', ""],
+    ["blank badge and a row attribute", blankQuantity, ' data-quantity="2"'],
+    ["absent badge and a row attribute", "", ' data-qty="2"'],
+    ["blank badge and a named selection control", blankQuantity + '<select hidden name="quantity"><option selected>2</option></select>', ""],
+    ["absent badge and a labelled control", '<input hidden aria-label="Quantity" value="2">', ""],
+    ["blank badge and an inert attribute declaration", blankQuantity + '<template><span data-qty="2"></span></template>', ""],
+    ["absent badge and excess alternate declarations", '<span data-qty="2"></span>'.repeat(9), ""],
+    ["explicit quantity and a contradictory attribute", '<div data-component="quantity">1</div><span data-qty="2"></span>', ""],
+  ])("review quantity proof keeps %s pending despite matching arithmetic", async (_name, quantity, rowAttrs) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : {
+      html: shipmentDetail.replace(blankQuantity, quantity)
+        .replace('<div class="a-fixed-left-grid">', '<div class="a-fixed-left-grid"' + rowAttrs + '>'),
+    };
+    const testRun = run();
+    expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
+    expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
+      retail: expect.objectContaining({
+        field: "quantity",
+        quantityEvidence: expect.objectContaining({ state: "present-unusable" }),
+      }),
+    }));
+    expect(testRun.fatalReports).toHaveLength(0);
+  });
+
+  test("review quantity proof ignores pack size and unrelated numeric metadata", async () => {
+    const html = shipmentDetail.replace(blankQuantity,
+      blankQuantity + '<span data-pack-size="6">6-pack</span><span data-count="2" aria-label="Pack size"></span>');
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html };
+    expect((await run().promise).outcomes).toMatchObject([{
+      status: "verified", order: { items: [{ quantity: 1, itemTotal: 42.5 }] },
+    }]);
+  });
 
   test.each([
     ["shipment wrapper with omitted badge", shipmentDetail.replace(blankQuantity, "")],
@@ -1397,7 +1492,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     const original = page.evaluate.bind(page);
     jest.spyOn(page, "evaluate").mockImplementation(async (fn, argument) => {
       const result = await original(fn, argument);
-      if (result && typeof result === "object" && "renderedIdentity" in result) {
+      if (result && typeof result === "object" && "documentTime" in result && !("rows" in result)) {
         await original((foreignId) => document.querySelector('[data-component="orderCard"]')
           ?.setAttribute("data-order-id", foreignId), id(17));
       }

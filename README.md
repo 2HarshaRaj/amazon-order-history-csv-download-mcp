@@ -1094,7 +1094,11 @@ modern `purchasedItems` containers and their owned rows. It preserves DOM order
 and separate lines for repeated ASINs and explicit zero-value items. Every row
 needs a current product identity. A semantic `orderCard` wrapper can own the
 detail merchandise when the conventional detail route, rendered order identity
-and authoritative Grand Total have been independently checked. The reader checks
+and authoritative Grand Total have been independently checked. The identity
+label and ID must be current and visible in the same detail scope. Ordinary
+inline elements can split the label or ID. Concealed text, overlays and
+historical markup cannot supply positive identity proof, and concealed
+conflicting declarations still veto it. The reader checks
 the full ancestor chain and requires current, ordered `shipments`,
 `shipmentsLeftGrid`, and `purchasedItems` scopes with owned fixed-left-grid rows.
 Intermediate wrappers may vary. Multiple shipment grids and rows can share the
@@ -1109,7 +1113,9 @@ structurally blank slot in a proven shipment row is equivalent to an absent
 badge under that convention. The reader checks the raw attributes and child
 nodes and accepts only bounded whitespace and an optional blank label. A hidden
 slot, alternate markup or label, added declaration, or incomplete evidence
-cannot establish that equivalence. Explicit quantities require readable,
+cannot establish that equivalence. The same bounded check includes quantity
+attributes and controls anywhere in the owned row, including the row element
+and sibling declarations. Explicit quantities require readable,
 agreeing evidence. The one-unit convention is a property of this recognized
 layout and is never derived from arithmetic.
 
