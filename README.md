@@ -1109,15 +1109,21 @@ Quantity accepts equivalent positive safe integers such as `Qty 1`,
 `Quantity: 1.0` and `1 unit`. The recognized `purchasedItems` layout uses an
 omitted quantity badge for one unit. The observed shipment layout retains the
 semantic slot as an empty `div[data-component="quantity"]`. A single current,
-structurally blank slot in a proven shipment row is equivalent to an absent
-badge under that convention. The reader checks the raw attributes and child
-nodes and accepts only bounded whitespace and an optional blank label. A hidden
-slot, alternate markup or label, added declaration, or incomplete evidence
-cannot establish that equivalence. The same bounded check includes quantity
-attributes and controls anywhere in the owned row, including the row element
-and sibling declarations. Explicit quantities require readable,
-agreeing evidence. The one-unit convention is a property of this recognized
-layout and is never derived from arithmetic.
+structurally blank slot in a proven shipment row is decorative. Its raw nodes
+must be bounded ASCII whitespace text, with no generated content. Its allowed
+attributes are `data-component="quantity"`, an optional bounded blank
+`aria-label`, and an optional exactly empty `class=""`. A class value
+containing whitespace or any other character fails the slot proof.
+
+The reader applies the one-unit omission convention when the proven slot is
+the sole quantity declaration. When an explicit badge accompanies the slot in
+either DOM order, the explicit quantity must pass the usual grammar,
+visibility and agreement checks. The slot still counts toward the raw
+declaration limit and diagnostic root count. Multiple slots, hidden and
+alternate declarations, malformed or conflicting evidence, and incomplete
+scans still fail. Quantity attributes and controls on the row itself and its
+descendants remain subject to the same checks. The recognized layout supplies
+the omission convention independently of financial reconciliation.
 
 The reader requires explicit current INR unit
 prices with agreement across visible and accessible evidence. When present, an
@@ -1253,9 +1259,11 @@ reject envelopes and persisted queue entries containing the new reason. Live
 use requires a separately reviewed PAL companion release that accepts the
 reason, verifies queue, state and receipt behavior, and pins the exact reviewed
 producer tree. The producer candidate can be reviewed and tested offline first.
-The shipment correction uses the same reason enum and six compatibility
-fixtures. The PAL companion pin for the previous Phase 1 tree still needs a
-separately reviewed repin to the exact corrected tree before a paired release.
+The shipment quantity-slot correction uses the same reason enum and six
+compatibility fixtures. After independent producer acceptance, the deployed
+PAL companion requires a separately reviewed repin to the exact corrected
+producer tree before a paired release. Merge and deployment require separate
+approval.
 For rollback, keep a consumer that accepts any reasons already persisted until
 the saved queue, state and receipts and the intended rollback versions are
 verified compatible. Rolling the producer back alone leaves persisted reasons in place.

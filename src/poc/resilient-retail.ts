@@ -914,6 +914,7 @@ export async function readResilientRetailItems(
         if (
           root.tagName !== "DIV" ||
           !root.matches('[data-component="quantity"]') ||
+          root.parentElement?.closest(quantitySelector) ||
           root.closest(
             priceSelector + ',[data-component="itemImage"],a,button,label',
           ) ||
@@ -933,6 +934,7 @@ export async function readResilientRetailItems(
           Array.from(root.attributes).every(
             ({ name, value }) =>
               name === "data-component" ||
+              (name === "class" && value === "") ||
               (name === "aria-label" && blank(value)),
           ) &&
           root.childNodes.length <= valueLimit &&
@@ -1000,7 +1002,18 @@ export async function readResilientRetailItems(
           templates.length > valueLimit ||
           templateNodes > rowLimit;
         if (!declarationCount && !incomplete) return null;
-        const representations = collect(roots, quantitySelector);
+        // Keep the raw count and completeness checks before separating the
+        // decorative slot from active quantity declarations.
+        const placeholders =
+          shipmentRows.has(row) && !incomplete
+            ? roots.filter(emptyQuantityPlaceholder)
+            : [];
+        const placeholder =
+          placeholders.length === 1 ? placeholders[0] : undefined;
+        const representations = collect(
+          placeholder ? roots.filter((root) => root !== placeholder) : roots,
+          quantitySelector,
+        );
         representations.blocked = Math.min(
           representations.blocked + blocked,
           rowLimit,
@@ -1009,11 +1022,7 @@ export async function readResilientRetailItems(
         return {
           rootCount: Math.min(declarationCount, rowLimit),
           emptyPlaceholder:
-            shipmentRows.has(row) &&
-            roots.length === 1 &&
-            blocked === 0 &&
-            !incomplete &&
-            emptyQuantityPlaceholder(roots[0]),
+            placeholder !== undefined && declarationCount === 1,
           representations,
         };
       };
