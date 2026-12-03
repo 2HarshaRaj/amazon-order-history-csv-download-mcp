@@ -54,6 +54,12 @@ const detail = readFileSync(
   join(__dirname, "fixtures", "order-detail-in-grand-total.html"),
   "utf8",
 );
+const shipmentDetail = readFileSync(
+  join(__dirname, "fixtures", "order-detail-in-shipment-retail.html"),
+  "utf8",
+);
+const blankQuantity = '<div data-component="quantity" aria-label=""></div>';
+const shipmentCard = '<div data-component="orderCard">';
 function card(
   n: number,
   day = 3,
@@ -1309,6 +1315,254 @@ testBrowser("resilient producer with offline Chromium", () => {
     orderId: id(n), orderDate: "2026-09-03",
     status: "unresolved", scope: "order", reason: "RETAIL_ITEM_FACTS_UNVERIFIED",
   });
+  const shipmentIdentity = '<p>Order # <span>' + id(1) + '</span></p>';
+
+  test.each([
+    ["opacity-zero", '<div style="opacity:0">' + shipmentIdentity + '</div>'],
+    ["hidden", '<div hidden>' + shipmentIdentity + '</div>'],
+    ["accessibility-hidden", '<div aria-hidden="true">' + shipmentIdentity + '</div>'],
+    ["clipped", '<div style="width:0; height:0; overflow:hidden">' + shipmentIdentity + '</div>'],
+    ["off the visible page", '<div style="position:absolute; left:-9000px">' + shipmentIdentity + '</div>'],
+    ["only the label visible", '<p>Order # <span aria-hidden="true">' + id(1) + '</span></p>'],
+    ["overlay", '<aside class="a-popover">' + shipmentIdentity + '</aside>'],
+    ["historical", '<p><s>Order # ' + id(1) + '</s></p>'],
+    ["competing identity owner", '<div data-order-id="' + id(1) + '">' + shipmentIdentity + '</div>'],
+  ])("review identity proof rejects a matching identity in %s content", async (_name, identity) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace(shipmentIdentity, identity) };
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(testRun.reportPending).not.toHaveBeenCalled();
+    expect(testRun.fatalReports[0].retail).toMatchObject({
+      ownership: { selector: "order-card-component", identityConflict: false },
+    });
+  });
+
+  test.each([
+    '<header><span>Order</span> <span>ID</span><b>: </b><strong>' + id(1) + '</strong></header>',
+    '<div><span>Or</span><b>der # </b><span>' + id(1).slice(0, 4) + '</span><em>' + id(1).slice(4) + '</em></div>',
+  ])("review identity proof accepts a legitimate inline label %#", async (identity) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace(shipmentIdentity, identity) };
+    expect((await run().promise).outcomes).toMatchObject([{ status: "verified", order: { orderTotal: 45 } }]);
+  });
+
+  test.each([
+    '<div hidden>Order # ' + id(17) + '</div>',
+    '<div aria-hidden="true"><span>Order # </span><b>' + id(17).slice(0, 4) + '</b><em>' + id(17).slice(4) + '</em></div>',
+    '<div hidden data-order-id="' + id(17) + '"></div>',
+  ])("review identity proof preserves rejection of a concealed conflict %#", async (conflict) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace(shipmentIdentity, shipmentIdentity + conflict) };
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "ROUTE_UNSAFE" });
+    expect(testRun.write).not.toHaveBeenCalled();
+  });
+
+  test("review identity proof still requires visibility after the initial detail check", async () => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html: shipmentDetail };
+    const page = await context.newPage();
+    const original = page.evaluate.bind(page);
+    jest.spyOn(page, "evaluate").mockImplementation(async (fn, argument) => {
+      const result = await original(fn, argument);
+      if (result && typeof result === "object" && "documentTime" in result && !("rows" in result)) {
+        await original(() => document.querySelector("p")?.setAttribute("aria-hidden", "true"));
+      }
+      return result;
+    });
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(testRun.write).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["blank badge and hidden sibling attribute", blankQuantity + '<span data-qty="2" hidden></span>', ""],
+    ["absent badge and visible sibling attribute", '<span data-quantity="2"></span>', ""],
+    ["blank badge and a row attribute", blankQuantity, ' data-quantity="2"'],
+    ["absent badge and a row attribute", "", ' data-qty="2"'],
+    ["blank badge and a named selection control", blankQuantity + '<select hidden name="quantity"><option selected>2</option></select>', ""],
+    ["absent badge and a labelled control", '<input hidden aria-label="Quantity" value="2">', ""],
+    ["blank badge and an inert attribute declaration", blankQuantity + '<template><span data-qty="2"></span></template>', ""],
+    ["absent badge and excess alternate declarations", '<span data-qty="2"></span>'.repeat(9), ""],
+    ["explicit quantity and a contradictory attribute", '<div data-component="quantity">1</div><span data-qty="2"></span>', ""],
+  ])("review quantity proof keeps %s pending despite matching arithmetic", async (_name, quantity, rowAttrs) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : {
+      html: shipmentDetail.replace(blankQuantity, quantity)
+        .replace('<div class="a-fixed-left-grid">', '<div class="a-fixed-left-grid"' + rowAttrs + '>'),
+    };
+    const testRun = run();
+    expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
+    expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
+      retail: expect.objectContaining({
+        field: "quantity",
+        quantityEvidence: expect.objectContaining({ state: "present-unusable" }),
+      }),
+    }));
+    expect(testRun.fatalReports).toHaveLength(0);
+  });
+
+  test("review quantity proof ignores pack size and unrelated numeric metadata", async () => {
+    const html = shipmentDetail.replace(blankQuantity,
+      blankQuantity + '<span data-pack-size="6">6-pack</span><span data-count="2" aria-label="Pack size"></span>');
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html };
+    expect((await run().promise).outcomes).toMatchObject([{
+      status: "verified", order: { items: [{ quantity: 1, itemTotal: 42.5 }] },
+    }]);
+  });
+
+  test.each([
+    ["shipment wrapper with omitted badge", shipmentDetail.replace(blankQuantity, "")],
+    ["blank slot without an order-card wrapper", shipmentDetail.replace(shipmentCard, "<div>")],
+    ["shipment wrapper and blank slot together", shipmentDetail],
+    ["different intervening wrappers and explicit quantity", shipmentDetail
+      .replace('<div class="fictional-shipment-shell">', "<div><article><aside>")
+      .replace("</section>\n      </div>", "</section></aside></article></div>")
+      .replace(blankQuantity, '<div data-component="quantity">Qty 1.0</div>')],
+  ])("verifies %s through resilient discovery, extraction and reconciliation", async (_name, html) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html };
+    const testRun = run();
+    const result = await testRun.promise;
+    expect(result.disposition).toBe("complete");
+    expect(result.outcomes).toMatchObject([{
+      status: "verified", order: {
+        orderTotal: 45, currency: "INR",
+        items: [{ lineIndex: 0, asin: "B000000501", quantity: 1, unitPrice: 42.5, itemTotal: 42.5 }],
+        adjustments: [{ type: "marketplace_fee", amount: 4 }, { type: "promotion", amount: -1.5 }],
+      },
+    }]);
+    expect(testRun.write).toHaveBeenCalledTimes(1);
+    expect(testRun.reportPending).not.toHaveBeenCalled();
+    expect(testRun.fatalReports).toHaveLength(0);
+  });
+
+  test("preserves repeated ASINs, zero lines and explicit quantity across multiple shipment grids", async () => {
+    const additionalRow = (quantity: string, amount: number): string =>
+      '<div class="a-fixed-left-grid"><div data-component="itemTitle">' +
+      '<a href="/dp/B000000501">Another fictional item</a></div>' + quantity +
+      '<div data-component="unitPrice">INR ' + amount + '</div></div>';
+    const html = shipmentDetail.replace("₹45.00", "₹51.00").replace("Subtotal:</div><div>₹42.50", "Subtotal:</div><div>₹48.50")
+      .replace('</section>\n      </div>', '</section></div><section data-component="shipmentsLeftGrid">' +
+        '<div data-component="purchasedItems">' + additionalRow('<span data-component="quantity">2</span>', 3) +
+        additionalRow("", 0) + '</div></section>');
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹51.00") + end } : { html };
+    const result = await run().promise;
+    expect(result.outcomes).toMatchObject([{ status: "verified", order: { items: [
+      { lineIndex: 0, asin: "B000000501", quantity: 1, itemTotal: 42.5 },
+      { lineIndex: 1, asin: "B000000501", quantity: 2, itemTotal: 6 },
+      { lineIndex: 2, asin: "B000000501", quantity: 1, itemTotal: 0 },
+    ] } }]);
+  });
+
+  test.each([
+    ["wrong wrapper identity", shipmentDetail.replace(shipmentCard, '<div data-component="orderCard" data-order-id="' + id(17) + '">'), "ROUTE_UNSAFE", undefined],
+    ["competing rendered identity", shipmentDetail.replace(shipmentCard, 'Order # ' + id(17) + shipmentCard), "ROUTE_UNSAFE", undefined],
+    ["missing rendered identity", shipmentDetail.replace('<p>Order # <span>' + id(1) + '</span></p>', ""), "SYSTEMIC_FAILURE", "order-card-component"],
+    ["nested wrapper", shipmentDetail.replace(shipmentCard, shipmentCard.repeat(2)), "SYSTEMIC_FAILURE", "order-card-component"],
+    ["competing wrapper", shipmentDetail.replace("</body>", shipmentCard + "</div></body>"), "SYSTEMIC_FAILURE", "order-card-component"],
+    ["legacy card ancestor behind the semantic wrapper", shipmentDetail.replace(shipmentCard, '<div class="order-card">' + shipmentCard), "SYSTEMIC_FAILURE", "legacy-order-card"],
+    ["dialog ancestor behind the semantic wrapper", shipmentDetail.replace(shipmentCard, '<div role="dialog">' + shipmentCard), "SYSTEMIC_FAILURE", "dialog"],
+    ["popover inside a row", shipmentDetail.replace(blankQuantity, '<aside popover>' + blankQuantity + "</aside>"), "SYSTEMIC_FAILURE", "popover"],
+    ["summary ancestor", shipmentDetail.replace(shipmentCard, '<div data-component="paymentSummary">' + shipmentCard), "SYSTEMIC_FAILURE", "payment-summary"],
+    ["summary inside the wrapper", shipmentDetail.replace(shipmentCard, shipmentCard + '<aside data-component="orderSummary">Fictional summary</aside>'), "SYSTEMIC_FAILURE", "order-summary"],
+    ["unrecognized shipment structure", shipmentDetail.replace("shipmentsLeftGrid", "unrecognizedGrid"), "SYSTEMIC_FAILURE", "order-card-component"],
+    ["unowned field between the wrapper and shipment", shipmentDetail.replace(shipmentCard, shipmentCard + '<div data-component="unitPrice">₹0</div>'), "SYSTEMIC_FAILURE", undefined],
+    ["unowned link between the wrapper and shipment", shipmentDetail.replace(shipmentCard, shipmentCard + '<a href="/dp/B000000502">Unowned fictional item</a>'), "SYSTEMIC_FAILURE", undefined],
+    ["extra zero-priced row", shipmentDetail.replace(blankQuantity, blankQuantity + '</div><div class="a-fixed-left-grid"><div data-component="unitPrice">₹0</div>'), "SYSTEMIC_FAILURE", undefined],
+  ])("keeps %s fatal and vetoes an earlier verified order", async (_name, html, reason, selector) => {
+    respond = url => isList(url) ? { html: card(1) + card(2) + end } :
+      url.searchParams.get("orderID") === id(1) ? conventional(url) : { html: html.replaceAll(id(1), id(2)) };
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason });
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(testRun.reportPending).not.toHaveBeenCalled();
+    expect(testRun.fatalReports).toHaveLength(1);
+    expect(testRun.fatalReports[0].order).toMatchObject({ orderId: id(2), orderIndex: 1 });
+    if (selector) {
+      expect(testRun.fatalReports[0].retail).toMatchObject({
+        reason: "RETAIL_FIELDS_UNOWNED",
+        ownership: { selector, depth: expect.any(Number), identityConflict: false },
+      });
+    }
+  });
+
+  test("retains the scope-level conflict flag if the wrapper changes after detail identity proof", async () => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html: shipmentDetail };
+    const page = await context.newPage();
+    const original = page.evaluate.bind(page);
+    jest.spyOn(page, "evaluate").mockImplementation(async (fn, argument) => {
+      const result = await original(fn, argument);
+      if (result && typeof result === "object" && "documentTime" in result && !("rows" in result)) {
+        await original((foreignId) => document.querySelector('[data-component="orderCard"]')
+          ?.setAttribute("data-order-id", foreignId), id(17));
+      }
+      return result;
+    });
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    expect(testRun.fatalReports[0].retail).toMatchObject({
+      ownership: {
+        selector: "order-card-component", relation: "ancestor", component: "purchased-items",
+        identityConflict: true,
+      },
+    });
+    expect(testRun.write).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["arbitrary blank span", '<span data-component="quantity"></span>'],
+    ["hidden root", '<div data-component="quantity" hidden></div>'],
+    ["aria-hidden root", '<div data-component="quantity" aria-hidden="true"></div>'],
+    ["offscreen root", '<div data-component="quantity" class="a-offscreen"></div>'],
+    ["hidden text", '<div data-component="quantity"><span hidden>2</span></div>'],
+    ["hidden label", '<div data-component="quantity"><span hidden aria-label="2"></span></div>'],
+    ["unknown markup", '<div data-component="quantity"><em></em></div>'],
+    ["inert markup", '<div data-component="quantity"><template><span>2</span></template></div>'],
+    ["quantity inside a template", '<template><template><div data-component="quantity">2</div></template></template>'],
+    ["quantity inside a second inert root", blankQuantity + '<template><div data-component="quantity">2</div></template>'],
+    ["input declaration", '<div data-component="quantity"><input type="hidden" value="2"></div>'],
+    ["standalone quantity input", '<input type="hidden" name="quantity" value="2">'],
+    ["alternate attribute", '<div data-component="quantity" data-qty="2"></div>'],
+    ["indirect label", '<div data-component="quantity" aria-labelledby="fictional"></div><span id="fictional" hidden>2</span>'],
+    ["explicit blank plus a second root", blankQuantity + blankQuantity],
+    ["nested quantity root", '<div data-component="quantity"><span data-component="quantity">1</span></div>'],
+    ["truncated blank text", '<div data-component="quantity">' + " ".repeat(201) + "</div>"],
+    ["truncated root count", blankQuantity.repeat(9)],
+    ["malformed explicit data", '<div data-component="quantity">1-2</div>'],
+    ["contradictory explicit data", '<div data-component="quantity" aria-label="2">1</div>'],
+  ])("keeps %s pending even when defaulting to one would reconcile", async (_name, quantity) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace(blankQuantity, quantity) };
+    const testRun = run();
+    expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
+    expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
+      retail: expect.objectContaining({
+        field: "quantity", quantityEvidence: { state: "present-unusable", rootCount: expect.any(Number) },
+      }),
+    }));
+  });
+
+  test.each([
+    ["absent", shipmentDetail.replace(blankQuantity, "").replace("INR 42.50", "INR 42.51"), "RETAIL_PRICE_CONFLICT"],
+    ["provably-empty", shipmentDetail.replace("INR 42.50", "INR 42.51"), "RETAIL_PRICE_CONFLICT"],
+    ["explicit-valid", shipmentDetail.replace(blankQuantity, '<div data-component="quantity">1</div>')
+      .replace("INR 42.50", "Line total: INR 42.50"), "RETAIL_PRICE_FORMAT"],
+    ["provably-empty", shipmentDetail.replace(blankQuantity, blankQuantity + '<div data-component="lineTotal">₹42.51</div>'), "RETAIL_LINE_TOTAL_CONFLICT"],
+  ])("retains quantity state %s when independent price evidence fails", async (state, html, reason) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html };
+    const testRun = run();
+    expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
+    expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
+      retail: expect.objectContaining({ reason, quantityEvidence: expect.objectContaining({ state }) }),
+    }));
+  });
+
+  test("a proven empty badge cannot override the independent Grand Total reconciliation", async () => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace("₹45.00", "₹45.02") };
+    const result = await run().promise;
+    expect(result.outcomes).toMatchObject([{ status: "unresolved", reason: "TOTAL_MISMATCH" }]);
+  });
 
   test("mixed orders retain separately attributed pending evidence before resetting the trace", async () => {
     respond = url => isList(url) ? { html: card(1) + card(2) + card(3) + end } :
@@ -1443,7 +1697,7 @@ testBrowser("resilient producer with offline Chromium", () => {
       if (isList(url)) return { html: card(1) + end };
       if (faultActive && fault === "failed main request") return { abort: true };
       if (faultActive && fault === "rate limited") return { status: 429 };
-      return pendingDetail(url);
+      return { html: shipmentDetail.replace(blankQuantity, '<div data-component="quantity">1-2</div>') };
     };
     const page = await context.newPage();
     const original = page.evaluate.bind(page);

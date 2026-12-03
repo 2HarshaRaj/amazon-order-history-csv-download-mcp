@@ -1233,7 +1233,7 @@ export async function extractOrderItems(
   requireStableDocument?.();
   await authenticate(targetPage);
   trace?.at("detail", "DETAIL_ORDER_MISMATCH");
-  if (resilient) await rejectConflictingDetailIdentity(targetPage, orderId, trace);
+  const detailIdentity = resilient ? await rejectConflictingDetailIdentity(targetPage, orderId, trace) : undefined;
   trace?.at("detail", "DETAIL_SELECTOR_MISSING");
   await targetPage
     .waitForSelector(
@@ -1276,7 +1276,10 @@ export async function extractOrderItems(
   trace?.at("items", "ITEM_EXTRACTION_FAILED");
   if (resilient) {
     try {
-      const items = await readResilientRetailItems(targetPage, trace);
+      const items = await readResilientRetailItems(targetPage, trace,
+        detailIdentity && detailOrderTotal && requireStableDocument && listedOrder?.orderId === orderId &&
+        listedOrder.status !== "cancelled" ? { ...detailIdentity, orderId, total: detailOrderTotal } : undefined,
+      );
       return {
         orderId,
         orderTotal: safeMoney(detailOrderTotal),

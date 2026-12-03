@@ -139,6 +139,14 @@ const orderIdSchema = z
     /^(?:\d{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i,
   );
 const GRAND_TOTAL = /^grand\s+total\b/i;
+// Let the retail scope check distinguish a validated detail total from a
+// caller-supplied Money value without changing the total or its wire shape.
+const verifiedDetailTotals = new WeakMap<Money, { page: Page; orderId: string; url: string }>();
+
+export function hasVerifiedDetailTotal(page: Page, orderId: string, total: Money): boolean {
+  const proof = verifiedDetailTotals.get(total);
+  return proof?.page === page && proof.orderId === orderId && proof.url === page.url();
+}
 
 /** Read the explicit Grand Total before any invoice navigation. URL identity and
  * a unique visible detail summary bind the source to the requested order.
@@ -325,6 +333,7 @@ export async function extractDetailOrderTotal(
         "DETAIL_TOTAL_MISSING",
         "Order-detail Grand Total is missing.",
       );
+    if (total) verifiedDetailTotals.set(total, { page, orderId, url: url.href });
     return total;
   } catch (error) {
     if (error instanceof DiagnosticError) throw error;

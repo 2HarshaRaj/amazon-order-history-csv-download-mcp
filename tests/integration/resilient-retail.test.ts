@@ -58,16 +58,64 @@ testBrowser("resilient retail reader in offline Chromium", () => {
   async function read(
     html: string,
     trace?: FailureDiagnostics,
+    path = "/gp/your-account/order-details",
   ): ReturnType<typeof readResilientRetailItems> {
     const page = await context.newPage();
     try {
-      await page.goto("https://www.amazon.in/gp/your-account/order-details");
+      await page.goto("https://www.amazon.in" + path);
       await page.setContent(html);
       return await readResilientRetailItems(page, trace);
     } finally {
       await page.close();
     }
   }
+
+  test.each(["/your-orders/orders", "/gp/your-account/order-details"])(
+    "the standalone reader has no shipment wrapper exception on %s",
+    async (path) => {
+      const html = '<section data-component="orderCard"><div data-component="shipments">' +
+        '<div data-component="shipmentsLeftGrid">' +
+        container(row(title() + unit())) + '</div></div></section>';
+      const error = await read(html, undefined, path).catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(ResilientExportError);
+      expect(getResilientRetailDiagnostic(error as ResilientExportError)).toMatchObject({
+        reason: "RETAIL_FIELDS_UNOWNED",
+        ownership: {
+          selector: "order-card-component", relation: "ancestor", depth: 3,
+          component: "purchased-items", wrapperCount: 1, shipmentCount: 1, gridCount: 1,
+          identityConflict: false,
+        },
+      });
+    },
+  );
+
+  test("rejects a wrapper with a claimed but unverified Grand Total", async () => {
+    const page = await context.newPage();
+    const orderId = "111-0000000-0000001";
+    try {
+      await page.goto("https://www.amazon.in/gp/your-account/order-details?orderID=" + orderId);
+      await page.setContent('<p>Order # ' + orderId + '</p><section data-component="orderCard">' +
+        '<div data-component="shipments"><div data-component="shipmentsLeftGrid">' +
+        container(row(title() + unit())) + '</div></div></section>');
+      const documentTime = await page.evaluate(() => performance.timeOrigin);
+      await expect(readResilientRetailItems(page, undefined, {
+        orderId, documentTime,
+        total: { amount: 9.25, currency: "INR", currencySymbol: "₹", formatted: "₹9.25" },
+      })).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("reports a forbidden self-match as depth zero", async () => {
+    const trace = new FailureDiagnostics();
+    const failure = await read(container(row(title() + unit()), 'role="dialog"'), trace)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ResilientExportError);
+    expect((await trace.fatalReport(failure, "order")).retail).toMatchObject({
+      ownership: { selector: "dialog", relation: "self", depth: 0, component: "purchased-items" },
+    });
+  });
 
   test.each(["1", "Qty: 1", "Quantity: 1", "Qty 1", "Quantity: 1.0", "1 unit"])(
     "emits the same facts for quantity %p",

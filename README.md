@@ -1092,10 +1092,34 @@ Adjustments use `order-detail-summary` or `amazon-now-bill-summary`.
 The resilient conventional retail reader takes one bounded snapshot of the
 modern `purchasedItems` containers and their owned rows. It preserves DOM order
 and separate lines for repeated ASINs and explicit zero-value items. Every row
-needs a current product identity. Quantity accepts equivalent positive safe
-integers such as `Qty 1`, `Quantity: 1.0` and `1 unit`. An omitted badge means one
-only in this recognized layout. A declared field must be readable and agree
-with other owned declarations. The reader requires explicit current INR unit
+needs a current product identity. A semantic `orderCard` wrapper can own the
+detail merchandise when the conventional detail route, rendered order identity
+and authoritative Grand Total have been independently checked. The identity
+label and ID must be current and visible in the same detail scope. Ordinary
+inline elements can split the label or ID. Concealed text, overlays and
+historical markup cannot supply positive identity proof, and concealed
+conflicting declarations still veto it. The reader checks
+the full ancestor chain and requires current, ordered `shipments`,
+`shipmentsLeftGrid`, and `purchasedItems` scopes with owned fixed-left-grid rows.
+Intermediate wrappers may vary. Multiple shipment grids and rows can share the
+same order wrapper. Competing cards or identities, nested ownership, summary or
+overlay merchandise, and fields or links outside the row partition remain fatal.
+
+Quantity accepts equivalent positive safe integers such as `Qty 1`,
+`Quantity: 1.0` and `1 unit`. The recognized `purchasedItems` layout uses an
+omitted quantity badge for one unit. The observed shipment layout retains the
+semantic slot as an empty `div[data-component="quantity"]`. A single current,
+structurally blank slot in a proven shipment row is equivalent to an absent
+badge under that convention. The reader checks the raw attributes and child
+nodes and accepts only bounded whitespace and an optional blank label. A hidden
+slot, alternate markup or label, added declaration, or incomplete evidence
+cannot establish that equivalence. The same bounded check includes quantity
+attributes and controls anywhere in the owned row, including the row element
+and sibling declarations. Explicit quantities require readable,
+agreeing evidence. The one-unit convention is a property of this recognized
+layout and is never derived from arithmetic.
+
+The reader requires explicit current INR unit
 prices with agreement across visible and accessible evidence. When present, an
 owned line total must match the quantity and unit price in paise. Basket
 reconciliation still runs independently with one-paise tolerance.
@@ -1107,6 +1131,13 @@ Retail traversal and text limits apply to merchandise scopes and evidence
 fields. The reader skips script, stylesheet and template payloads during text
 traversal and still checks for unowned merchandise declarations across the detail
 page. The separate detail identity and Grand Total checks still apply.
+The protected failure report records a fixed selector identifier for an
+ownership boundary, whether it matched the starting element or an ancestor,
+its relative depth, the recognized component where applicable, scope counts
+and any observed identity conflict. Retail field reports distinguish absent,
+provably empty, explicitly valid and unusable quantity evidence. These facts
+describe the reader's decision in the inspected layout. Reports stay
+owner-local and retain the existing storage and redaction rules.
 
 Unproven merchandise scope or identity is fatal. Ambiguous owned quantities and
 prices on healthy, same-order conventional details with a verified Grand Total
@@ -1222,6 +1253,9 @@ reject envelopes and persisted queue entries containing the new reason. Live
 use requires a separately reviewed PAL companion release that accepts the
 reason, verifies queue, state and receipt behavior, and pins the exact reviewed
 producer tree. The producer candidate can be reviewed and tested offline first.
+The shipment correction uses the same reason enum and six compatibility
+fixtures. The PAL companion pin for the previous Phase 1 tree still needs a
+separately reviewed repin to the exact corrected tree before a paired release.
 For rollback, keep a consumer that accepts any reasons already persisted until
 the saved queue, state and receipts and the intended rollback versions are
 verified compatible. Rolling the producer back alone leaves persisted reasons in place.

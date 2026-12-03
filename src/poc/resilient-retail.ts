@@ -1,53 +1,100 @@
 /// <reference lib="dom" />
 import type { Page } from "playwright";
-import { amazonUrl, ResilientExportError } from "./resilient-proof";
+import type { Money } from "../core/types/money";
+import { hasVerifiedDetailTotal } from "./order-total";
+import {
+  amazonUrl,
+  hasOrderIdentity,
+  ResilientExportError,
+} from "./resilient-proof";
 import type { FailureDiagnostics } from "./failure-diagnostics";
 import {
   MAX_RETAIL_REPRESENTATIONS,
+  MAX_RETAIL_ANCESTOR_DEPTH,
   MAX_RETAIL_ROWS,
   MAX_RETAIL_TEXT,
   resilientRetailFailure,
   retailRepresentation,
   type ResilientRetailDiagnostic,
   type RetailFieldReason,
+  type RetailQuantityEvidence,
   type RetailScopeReason,
+  type RetailScopeSelector,
 } from "./resilient-retail-diagnostics";
+
+const DETAIL_ID_LABEL =
+  /\bOrder\s*(?:#|ID\b|number\b)\s*:?[\s#]*((?:[A-Z0-9]{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))/i;
 
 export async function rejectConflictingDetailIdentity(
   page: Page,
   orderId: string,
   trace?: FailureDiagnostics,
-): Promise<void> {
-  const conflict = await page.evaluate((expected) => {
-    const nodes = Array.from(document.body.querySelectorAll("*"));
-    if (nodes.length > 12000) return {};
-    const idPattern =
-      /^(?:[A-Z0-9]{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
-    const owner = nodes.find(
-      (el) =>
-        el.hasAttribute("data-order-id") &&
-        el.getAttribute("data-order-id") !== expected,
-    );
-    if (owner) {
-      const actual = owner.getAttribute("data-order-id") ?? "";
-      return { actual: idPattern.test(actual) ? actual : undefined };
-    }
-    const text = nodes
-      .filter((el) => !el.closest("script,style,template"))
-      .flatMap((el) =>
-        Array.from(el.childNodes)
-          .filter((node) => node.nodeType === 3)
-          .map((node) => node.textContent ?? ""),
-      )
-      .join(" ");
-    const mismatch = Array.from(
-      text.matchAll(
-        /\bOrder\s*(?:#|ID\b|number\b)\s*:?[\s#]*((?:[A-Z0-9]{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}))/gi,
-      ),
-    ).find((match) => match[1] !== expected);
-    return mismatch ? { actual: mismatch[1] } : null;
-  }, orderId);
-  if (conflict) {
+): Promise<{ documentTime: number }> {
+  const conflict = await page.evaluate(
+    ({ expected, labelPattern }) => {
+      if (document.body.getElementsByTagName("*").length > 12000) return {};
+      const owner = [
+        document.body,
+        ...Array.from(document.body.querySelectorAll("[data-order-id]")),
+      ].find(
+        (el) =>
+          el.hasAttribute("data-order-id") &&
+          el.getAttribute("data-order-id") !== expected,
+      );
+      const idPattern =
+        /^(?:[A-Z0-9]{3}-\d{7}-\d{7}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
+      if (owner) {
+        const actual = owner.getAttribute("data-order-id") ?? "";
+        return { actual: idPattern.test(actual) ? actual : undefined };
+      }
+      const walker = document.createTreeWalker(
+        document.body,
+        NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+        (node) =>
+          node instanceof Element && node.matches("script,style,template")
+            ? NodeFilter.FILTER_REJECT
+            : NodeFilter.FILTER_ACCEPT,
+      );
+      const text: string[] = [];
+      const inlineText: string[] = [];
+      const blockParents = new Map<Element, Element>();
+      let previousBlock: Element | undefined;
+      let textLength = 0;
+      let visited = 0;
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (++visited > 24000) return {};
+        if (!(node instanceof Text) || !node.parentElement) continue;
+        const value = node.data;
+        textLength += value.length;
+        if (textLength > 240000) return {};
+        text.push(value);
+        const parent = node.parentElement;
+        let block = blockParents.get(parent);
+        if (!block) {
+          block = parent;
+          while (
+            block.parentElement &&
+            /^(?:inline|contents)/.test(getComputedStyle(block).display)
+          )
+            block = block.parentElement;
+          blockParents.set(parent, block);
+        }
+        if (previousBlock !== block) inlineText.push(" ");
+        inlineText.push(value);
+        previousBlock = block;
+      }
+      const idLabel = new RegExp(labelPattern, "gi");
+      // The raw scan retains concealed declarations and supports inline splits.
+      const mismatch = [text.join(" "), inlineText.join("")]
+        .flatMap((value) => Array.from(value.matchAll(idLabel)))
+        .find((match) => match[1] !== expected);
+      return mismatch
+        ? { actual: mismatch[1] }
+        : { documentTime: performance.timeOrigin };
+    },
+    { expected: orderId, labelPattern: DETAIL_ID_LABEL.source },
+  );
+  if (conflict.documentTime === undefined) {
     trace?.compare({
       field: "detail-order-id",
       expected: orderId,
@@ -55,6 +102,7 @@ export async function rejectConflictingDetailIdentity(
     });
     throw new ResilientExportError("ROUTE_UNSAFE");
   }
+  return { documentTime: conflict.documentTime };
 }
 
 type Representations = {
@@ -68,7 +116,11 @@ type RetailRow = {
   href: string;
   productLinks: string[];
   declaredAsins: string[];
-  quantity: Representations | null;
+  quantity: {
+    rootCount: number;
+    emptyPlaceholder: boolean;
+    representations: Representations;
+  } | null;
   unitPrice: Representations;
   lineTotal: Representations | null;
 };
@@ -79,6 +131,15 @@ type ScopeFailure = {
   rowIndex?: number;
   rowCount?: number;
   containerCount?: number;
+  ownership?: Extract<
+    ResilientRetailDiagnostic,
+    { stage: "retail-scope" }
+  >["ownership"];
+};
+type RetailDetailProof = {
+  orderId: string;
+  documentTime: number;
+  total: Money;
 };
 type RetailSnapshot =
   | ScopeFailure
@@ -141,13 +202,76 @@ function pricePaise(
 export async function readResilientRetailItems(
   page: Page,
   trace?: FailureDiagnostics,
+  detailProof?: RetailDetailProof,
 ): Promise<RetailItem[]> {
+  const detailUrl = detailProof && amazonUrl(page.url());
+  const verifiedDetail =
+    detailProof &&
+    detailUrl &&
+    hasVerifiedDetailTotal(page, detailProof.orderId, detailProof.total) &&
+    ["/gp/your-account/order-details", "/your-orders/order-details"].includes(
+      detailUrl.pathname,
+    ) &&
+    hasOrderIdentity(detailUrl, detailProof.orderId)
+      ? {
+          orderId: detailProof.orderId,
+          documentTime: detailProof.documentTime,
+          url: page.url(),
+        }
+      : undefined;
   const proof = await page.evaluate(
-    ({ rowLimit, textLimit, valueLimit }): RetailSnapshot => {
+    ({
+      rowLimit,
+      textLimit,
+      valueLimit,
+      depthLimit,
+      verifiedDetail,
+      labelPattern,
+    }): RetailSnapshot => {
       const rawTextLimit = 16000;
       const region = '[data-component="purchasedItems"]';
+      const shipment = '[data-component="shipments"]';
+      const shipmentGrid = '[data-component="shipmentsLeftGrid"]';
+      const orderCard = '[data-component="orderCard"]';
+      const cardSelector = orderCard + ",.order-card,.js-order-card";
+      const summaryBoundaries: [RetailScopeSelector, string][] = [
+        ["detail-summary", "#od-subtotals"],
+        ["order-summary", '[data-component="orderSummary"],.orderSummary'],
+        ["payment-summary", '[data-component="paymentSummary"]'],
+        [
+          "payment-plan-summary",
+          '[data-component="viewPaymentPlanSummaryWidget"]',
+        ],
+        [
+          "list-header",
+          '.order-header,.order-info,[data-component="orderHeader"]',
+        ],
+      ];
+      const blockedBoundaries: [RetailScopeSelector, string][] = [
+        ["legacy-order-card", ".order-card"],
+        ["js-order-card", ".js-order-card"],
+        ...summaryBoundaries,
+        [
+          "dialog",
+          'dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"]',
+        ],
+        ["popover", ".a-popover,.a-popover-content,[popover]"],
+      ];
       const titleSelector = '[data-component="itemTitle"]';
-      const quantitySelector = '[data-component="quantity"], .od-item-view-qty';
+      const quantitySelector =
+        '[data-component="quantity"], .od-item-view-qty, input[name="quantity" i]';
+      const quantityAttributes = "[data-quantity],[data-qty]";
+      const quantityControls =
+        'input,select,textarea,button,output,[role="spinbutton"]';
+      const isAlternateQuantity = (element: Element): boolean => {
+        if (element.matches(quantityAttributes)) return true;
+        if (!element.matches(quantityControls)) return false;
+        return ["name", "aria-label"].some((attribute) =>
+          /^(?:qty|quantity)$/i.test(
+            element.getAttribute(attribute)?.trim() ?? "",
+          ),
+        );
+      };
       const unitSelector = '[data-component="unitPrice"]';
       const lineSelector =
         '[data-component="lineTotal"], [data-component="itemTotal"]';
@@ -215,19 +339,29 @@ export async function readResilientRetailItems(
         }
         return true;
       };
-      const renderedText = (node: Text): boolean => {
+      const renderedText = (
+        node: Text,
+        identitySlice?: { start: number; end: number },
+      ): boolean => {
         const parent = node.parentElement;
         if (!parent || /^rgba\(.+,\s*0\)$/.test(style(parent).color))
           return false;
         const range = document.createRange();
         range.selectNodeContents(node);
+        if (identitySlice) {
+          range.setStart(node, identitySlice.start);
+          range.setEnd(node, identitySlice.end);
+        }
         let { top, right, bottom, left } = range.getBoundingClientRect();
+        const original = { top, right, bottom, left };
+        let fixed = false;
         for (
           let el: Element | null = parent;
           el && el !== document.body;
           el = el.parentElement
         ) {
           const css = style(el);
+          fixed ||= css.position === "fixed";
           if (
             !["clip", "hidden"].includes(css.overflowX) &&
             !["clip", "hidden"].includes(css.overflowY)
@@ -243,7 +377,120 @@ export async function readResilientRetailItems(
             bottom = Math.min(bottom, rect.bottom);
           }
         }
+        if (identitySlice) {
+          // Identity must be visible in full. Ordinary scrollable page content
+          // can be below the viewport, unlike fixed content outside the window.
+          return (
+            right > left &&
+            bottom > top &&
+            left === original.left &&
+            top === original.top &&
+            right === original.right &&
+            bottom === original.bottom &&
+            (fixed
+              ? left >= 0 &&
+                top >= 0 &&
+                right <= innerWidth &&
+                bottom <= innerHeight
+              : left + scrollX >= 0 && top + scrollY >= 0)
+          );
+        }
         return right > left && bottom > top;
+      };
+
+      const detailIdentity = (
+        expected: string,
+      ): {
+        owners: Set<Element | null>;
+        conflict: boolean;
+      } => {
+        const owners = new Set<Element | null>();
+        const boundary = [
+          ...blockedBoundaries.map(([, selector]) => selector),
+          shipment,
+          shipmentGrid,
+          region,
+          ".a-offscreen",
+          '[aria-hidden="true" i]',
+        ].join(",");
+        const ownerSelector = cardSelector + ",[data-order-id]";
+        const label = new RegExp(labelPattern + "(?![A-Z0-9-])", "gi");
+        type Fragment = { node: Text; offset: number; length: number };
+        let fragments: Fragment[] = [];
+        let stream = "";
+        let flow: Element | undefined;
+        let owner: Element | null = null;
+        let conflict = false;
+        let labels = 0;
+        const finish = (): void => {
+          for (const match of stream.matchAll(label)) {
+            if (++labels > rowLimit) break;
+            if (match[1] !== expected) {
+              conflict = true;
+              continue;
+            }
+            const start = match.index ?? 0;
+            const end = start + match[0].length;
+            const visible = fragments.every(({ node, offset, length }) => {
+              const from = Math.max(start - offset, 0);
+              const to = Math.min(end - offset, length);
+              if (from >= to || !node.data.slice(from, to).trim()) return true;
+              const parent = node.parentElement;
+              return (
+                !!parent &&
+                !parent.closest(boundary) &&
+                current(parent, "scope") &&
+                current(parent, "visual") &&
+                renderedText(node, { start: from, end: to })
+              );
+            });
+            if (visible) owners.add(owner);
+          }
+          fragments = [];
+          stream = "";
+        };
+        const walker = evidenceWalker(document.body);
+        let visited = 0;
+        let textLength = 0;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (++visited > 24000 || labels > rowLimit)
+            return { owners: new Set(), conflict };
+          if (!(node instanceof Text) || !node.parentElement) {
+            if (
+              node instanceof Element &&
+              node.hasAttribute("data-order-id") &&
+              node.getAttribute("data-order-id") !== expected
+            )
+              conflict = true;
+            if (
+              node instanceof HTMLBRElement ||
+              (stream &&
+                node instanceof Element &&
+                !/^(?:inline|contents)/.test(style(node).display))
+            )
+              finish();
+            continue;
+          }
+          const value = node.data;
+          textLength += value.length;
+          if (textLength > 240000) return { owners: new Set(), conflict };
+          const parent = node.parentElement;
+          let block = parent;
+          while (
+            block.parentElement &&
+            /^(?:inline|contents)/.test(style(block).display)
+          )
+            block = block.parentElement;
+          const textOwner = parent.closest(ownerSelector);
+          if (flow !== block || owner !== textOwner) finish();
+          flow = block;
+          owner = textOwner;
+          fragments.push({ node, offset: stream.length, length: value.length });
+          stream += value;
+        }
+        finish();
+        if (labels > rowLimit) owners.clear();
+        return { owners, conflict };
       };
 
       const containers = Array.from(document.querySelectorAll(region));
@@ -258,8 +505,157 @@ export async function readResilientRetailItems(
         return { ...scope, reason: "RETAIL_SCOPE_LIMIT" };
       const rows: Element[] = [];
       const rowOwners = new Set<Element>();
+      const shipmentRows = new Set<Element>();
+      const sameDetail =
+        verifiedDetail?.documentTime === performance.timeOrigin &&
+        verifiedDetail.url === location.href
+          ? verifiedDetail
+          : undefined;
+      const identity = sameDetail && detailIdentity(sameDetail.orderId);
+      const shipmentScopes = Array.from(document.querySelectorAll(shipment));
+      const shipmentGrids = Array.from(document.querySelectorAll(shipmentGrid));
+      const cards = Array.from(document.querySelectorAll(cardSelector));
+      const componentId = (
+        node: Element,
+      ):
+        | "purchased-items"
+        | "shipments"
+        | "shipments-left-grid"
+        | undefined => {
+        if (node.matches(region)) return "purchased-items";
+        if (node.matches(shipment)) return "shipments";
+        if (node.matches(shipmentGrid)) return "shipments-left-grid";
+        return undefined;
+      };
+      const identityConflict = (node: Element): boolean =>
+        !!verifiedDetail &&
+        node.hasAttribute("data-order-id") &&
+        node.getAttribute("data-order-id") !== verifiedDetail.orderId;
+      const boundaryFailure = (
+        selector: RetailScopeSelector,
+        origin: Element,
+        depth: number,
+        conflict: boolean,
+      ): ScopeFailure => ({
+        ...scope,
+        reason: "RETAIL_FIELDS_UNOWNED",
+        ownership: {
+          selector,
+          relation: depth === 0 ? "self" : "ancestor",
+          depth,
+          component: componentId(origin),
+          identityConflict: conflict,
+          wrapperCount: Math.min(cards.length, rowLimit),
+          shipmentCount: Math.min(shipmentScopes.length, rowLimit),
+          gridCount: Math.min(shipmentGrids.length, rowLimit),
+        },
+      });
+      const blockedBoundary = (
+        node: Element,
+      ): RetailScopeSelector | undefined =>
+        blockedBoundaries.find(([, selector]) => node.matches(selector))?.[0];
+      let ownedWrapper: Element | undefined;
       let scopeNodes = 0;
       for (const container of containers) {
+        const ancestors: Element[] = [];
+        for (
+          let node: Element | null = container;
+          node;
+          node = node.parentElement
+        ) {
+          if (ancestors.length > depthLimit)
+            return { ...scope, reason: "RETAIL_SCOPE_LIMIT" };
+          ancestors.push(node);
+        }
+        const conflict =
+          identity?.conflict === true || ancestors.some(identityConflict);
+        const blockedDepth = ancestors.findIndex(
+          (node) => blockedBoundary(node) !== undefined,
+        );
+        if (blockedDepth >= 0) {
+          const selector = blockedBoundary(ancestors[blockedDepth]);
+          if (selector)
+            return boundaryFailure(selector, container, blockedDepth, conflict);
+        }
+        const wrappers = ancestors.filter((node) => node.matches(orderCard));
+        const gridsOnPath = ancestors.filter((node) =>
+          node.matches(shipmentGrid),
+        );
+        const shipmentsOnPath = ancestors.filter((node) =>
+          node.matches(shipment),
+        );
+        const [wrapper] = wrappers;
+        const [grid] = gridsOnPath;
+        const [section] = shipmentsOnPath;
+        const ownedShipment =
+          !!identity &&
+          (identity.owners.has(null) ||
+            ancestors.some((node) => identity.owners.has(node))) &&
+          !conflict &&
+          gridsOnPath.length === 1 &&
+          shipmentsOnPath.length === 1 &&
+          grid.contains(container) &&
+          section.contains(grid) &&
+          current(grid, "scope") &&
+          current(section, "scope");
+        if (wrapper) {
+          const wrapperDepth = ancestors.indexOf(wrapper);
+          if (
+            !ownedShipment ||
+            wrappers.length !== 1 ||
+            cards.length !== 1 ||
+            !wrapper.contains(section) ||
+            !current(wrapper, "scope") ||
+            containers.some((candidate) => !wrapper.contains(candidate))
+          )
+            return boundaryFailure(
+              "order-card-component",
+              container,
+              wrapperDepth,
+              conflict,
+            );
+          if (!ownedWrapper) {
+            for (const [selectorId, selector] of summaryBoundaries) {
+              const summary = wrapper.querySelector(selector);
+              if (summary)
+                return boundaryFailure(selectorId, summary, 0, conflict);
+            }
+            const ownedIdentityConflict = Array.from(
+              wrapper.querySelectorAll("[data-order-id]"),
+            ).some(identityConflict);
+            if (ownedIdentityConflict)
+              return boundaryFailure(
+                "order-card-component",
+                container,
+                wrapperDepth,
+                true,
+              );
+            if (
+              shipmentScopes.length > rowLimit ||
+              shipmentGrids.length > rowLimit
+            )
+              return { ...scope, reason: "RETAIL_SCOPE_LIMIT" };
+            if (
+              shipmentScopes.some(
+                (candidate) =>
+                  !wrapper.contains(candidate) ||
+                  !shipmentGrids.some((child) => candidate.contains(child)),
+              ) ||
+              shipmentGrids.some(
+                (candidate) =>
+                  !wrapper.contains(candidate) ||
+                  !containers.some((child) => candidate.contains(child)),
+              )
+            )
+              return boundaryFailure(
+                "order-card-component",
+                container,
+                wrapperDepth,
+                conflict,
+              );
+            ownedWrapper = wrapper;
+          }
+        }
         if (!current(container, "scope"))
           return { ...scope, reason: "RETAIL_CONTAINER_NOT_CURRENT" };
         if (container.parentElement?.closest(region))
@@ -270,15 +666,16 @@ export async function readResilientRetailItems(
           if (++scopeNodes > 24000)
             return { ...scope, reason: "RETAIL_SCOPE_LIMIT" };
         }
-        if (
-          container.closest(
-            '.order-card,.js-order-card,[data-component="orderCard"],#od-subtotals,[role="dialog"],.a-popover',
-          )
-        )
-          return { ...scope, reason: "RETAIL_FIELDS_UNOWNED" };
         const grids = Array.from(
           container.querySelectorAll(".a-fixed-left-grid"),
         );
+        if (wrapper && !grids.length)
+          return boundaryFailure(
+            "order-card-component",
+            container,
+            ancestors.indexOf(wrapper),
+            conflict,
+          );
         if (
           grids.some(
             (row) =>
@@ -292,6 +689,8 @@ export async function readResilientRetailItems(
         for (const row of grids.length ? grids : [container]) {
           rows.push(row);
           rowOwners.add(row);
+          if (ownedShipment && grids.length && (wrapper || cards.length === 0))
+            shipmentRows.add(row);
         }
       }
       if (rows.length > rowLimit)
@@ -306,16 +705,19 @@ export async function readResilientRetailItems(
       // Explicit retail fields outside the partition and product links between
       // rows are positive evidence that the recognized scopes are incomplete.
       const productPath = /\/(?:dp|gp\/product|gp\/aw\/d)\//i;
-      const unowned = Array.from(
+      const declarations = Array.from(
         document.querySelectorAll(
-          fields + "," + region + " a[href],.a-fixed-left-grid a[href]",
+          fields +
+            "," +
+            region +
+            " a[href],.a-fixed-left-grid a[href]" +
+            (ownedWrapper ? "," + orderCard + " a[href]" : ""),
         ),
       ).filter(
         (el) =>
-          (el.matches(fields) ||
-            productPath.test(el.getAttribute("href") ?? "")) &&
-          !owner(el),
+          el.matches(fields) || productPath.test(el.getAttribute("href") ?? ""),
       );
+      const unowned = declarations.filter((el) => !owner(el));
       if (unowned.length)
         return {
           ...rowScope,
@@ -323,13 +725,40 @@ export async function readResilientRetailItems(
           matchCount: Math.min(unowned.length, rowLimit),
           expectedCount: 0,
         };
-      for (const container of containers) {
+      for (const declaration of declarations) {
+        for (
+          let node: Element | null = declaration, depth = 0;
+          node;
+          node = node.parentElement, depth++
+        ) {
+          if (depth > depthLimit)
+            return { ...rowScope, reason: "RETAIL_SCOPE_LIMIT" };
+          if (node.matches(region)) break; // The container and its ancestors were checked above.
+          const selector =
+            blockedBoundary(node) ??
+            (node.matches(orderCard) ? "order-card-component" : undefined);
+          if (selector)
+            return {
+              ...rowScope,
+              ...boundaryFailure(
+                selector,
+                declaration,
+                depth,
+                identityConflict(node),
+              ),
+            };
+        }
+      }
+      for (const container of ownedWrapper ? [ownedWrapper] : containers) {
         const textNodes = evidenceWalker(container);
+        let visited = 0;
         for (
           let node = textNodes.nextNode();
           node;
           node = textNodes.nextNode()
         ) {
+          if (++visited > 24000)
+            return { ...rowScope, reason: "RETAIL_SCOPE_LIMIT" };
           if (
             node.nodeType === Node.TEXT_NODE &&
             node.parentElement &&
@@ -354,6 +783,10 @@ export async function readResilientRetailItems(
         let blocked = 0;
         let omitted = roots.length > valueLimit;
         let roleConflict = false;
+        const quantityRole = role === quantitySelector;
+        const alternateQuantity =
+          "input,select,textarea,button,script,style,template,noscript,[role],[aria-labelledby],[aria-describedby],[aria-valuenow],[aria-valuetext],[title],[value]," +
+          quantityAttributes;
         const keep = (raw: string): void => {
           if (raw.length > rawTextLimit) {
             omitted = true;
@@ -389,6 +822,12 @@ export async function readResilientRetailItems(
         };
         for (const root of roots.slice(0, valueLimit)) {
           const priorValues = values.length;
+          if (
+            quantityRole &&
+            (root.matches(alternateQuantity) ||
+              root.querySelector(alternateQuantity))
+          )
+            blocked++;
           if (
             conflictingRole &&
             (root.querySelector(conflictingRole) ||
@@ -457,7 +896,10 @@ export async function readResilientRetailItems(
           }
           keep(visual.text);
           for (const stream of accessible.values()) keep(stream.text);
-          if (values.length === priorValues && !root.querySelector(role))
+          if (
+            values.length === priorValues &&
+            (quantityRole || !root.querySelector(role))
+          )
             blocked++;
         }
         return {
@@ -465,6 +907,114 @@ export async function readResilientRetailItems(
           blocked: Math.min(blocked, rowLimit),
           omitted,
           roleConflict,
+        };
+      };
+
+      const emptyQuantityPlaceholder = (root: Element): boolean => {
+        if (
+          root.tagName !== "DIV" ||
+          !root.matches('[data-component="quantity"]') ||
+          root.closest(
+            priceSelector + ',[data-component="itemImage"],a,button,label',
+          ) ||
+          !current(root, "scope") ||
+          !current(root, "visual") ||
+          !Array.from(root.getClientRects()).some((rect) => rect.width > 0) ||
+          ["::before", "::after"].some(
+            (pseudo) => getComputedStyle(root, pseudo).content !== "none",
+          )
+        )
+          return false;
+        // A bare component can reserve the badge slot without declaring a value.
+        // Inspect raw nodes and attributes, including things the text collector skips.
+        const blank = (raw: string): boolean =>
+          raw.length <= textLimit && /^[\t\n\r ]*$/.test(raw);
+        return (
+          Array.from(root.attributes).every(
+            ({ name, value }) =>
+              name === "data-component" ||
+              (name === "aria-label" && blank(value)),
+          ) &&
+          root.childNodes.length <= valueLimit &&
+          Array.from(root.childNodes).every(
+            (node) =>
+              node.nodeType === Node.TEXT_NODE && blank(node.nodeValue ?? ""),
+          ) &&
+          (root.textContent?.length ?? 0) <= textLimit
+        );
+      };
+      const quantitySnapshot = (row: Element): RetailRow["quantity"] => {
+        const roots: Element[] = [];
+        const templates: HTMLTemplateElement[] = [];
+        let declarationCount = 0;
+        let blocked = 0;
+        const inspect = (element: Element, inert: boolean): void => {
+          if (element instanceof HTMLTemplateElement) templates.push(element);
+          const primary = element.matches(quantitySelector);
+          const alternate = isAlternateQuantity(element);
+          if (!primary && !alternate) return;
+          declarationCount++;
+          if (alternate || inert) blocked++;
+          if (primary && !inert && roots.length < valueLimit)
+            roots.push(element);
+        };
+        let visited = 0;
+        const walker = document.createTreeWalker(row, NodeFilter.SHOW_ELEMENT);
+        inspect(row, false);
+        for (
+          let element = walker.nextNode();
+          element;
+          element = walker.nextNode()
+        ) {
+          if (++visited > 24000 || declarationCount > valueLimit) break;
+          inspect(element as Element, false);
+        }
+        // Template content is outside ordinary selector traversal. It cannot
+        // supply quantity, but any declaration prevents applying omission.
+        let templateNodes = 0;
+        for (
+          let index = 0;
+          index < templates.length &&
+          index < valueLimit &&
+          declarationCount <= valueLimit;
+          index++
+        ) {
+          const walker = document.createTreeWalker(
+            templates[index].content,
+            NodeFilter.SHOW_ELEMENT,
+          );
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (
+              ++templateNodes > rowLimit ||
+              templates.length > valueLimit ||
+              declarationCount > valueLimit
+            )
+              break;
+            inspect(node as Element, true);
+          }
+          if (templateNodes > rowLimit) break;
+        }
+        const incomplete =
+          visited > 24000 ||
+          declarationCount > valueLimit ||
+          templates.length > valueLimit ||
+          templateNodes > rowLimit;
+        if (!declarationCount && !incomplete) return null;
+        const representations = collect(roots, quantitySelector);
+        representations.blocked = Math.min(
+          representations.blocked + blocked,
+          rowLimit,
+        );
+        representations.omitted ||= incomplete;
+        return {
+          rootCount: Math.min(declarationCount, rowLimit),
+          emptyPlaceholder:
+            shipmentRows.has(row) &&
+            roots.length === 1 &&
+            blocked === 0 &&
+            !incomplete &&
+            emptyQuantityPlaceholder(roots[0]),
+          representations,
         };
       };
 
@@ -566,7 +1116,6 @@ export async function readResilientRetailItems(
           if (unassignedFact.test(node.nodeValue ?? ""))
             return { ...context, reason: "RETAIL_FIELDS_UNOWNED" };
         }
-        const quantities = Array.from(row.querySelectorAll(quantitySelector));
         const unit = Array.from(row.querySelectorAll(unitSelector));
         const line = Array.from(row.querySelectorAll(lineSelector));
         snapshot.push({
@@ -574,9 +1123,7 @@ export async function readResilientRetailItems(
           href,
           productLinks,
           declaredAsins,
-          quantity: quantities.length
-            ? collect(quantities, quantitySelector)
-            : null,
+          quantity: quantitySnapshot(row),
           unitPrice: collect(
             unit,
             unitSelector,
@@ -593,6 +1140,9 @@ export async function readResilientRetailItems(
       rowLimit: MAX_RETAIL_ROWS,
       textLimit: MAX_RETAIL_TEXT,
       valueLimit: MAX_RETAIL_REPRESENTATIONS,
+      depthLimit: MAX_RETAIL_ANCESTOR_DEPTH,
+      verifiedDetail,
+      labelPattern: DETAIL_ID_LABEL.source,
     },
   );
 
@@ -636,6 +1186,15 @@ export async function readResilientRetailItems(
   });
 
   return identified.map((row, rowIndex): RetailItem => {
+    const quantityEvidence: RetailQuantityEvidence = {
+      state:
+        row.quantity === null
+          ? "absent"
+          : row.quantity.emptyPlaceholder
+            ? "provably-empty"
+            : "present-unusable",
+      rootCount: row.quantity?.rootCount ?? 0,
+    };
     const reject = (
       reason: RetailFieldReason,
       field: RetailField,
@@ -662,6 +1221,7 @@ export async function readResilientRetailItems(
         ),
         blockedCount: evidence.blocked,
         omitted: evidence.omitted ? true : undefined,
+        quantityEvidence,
       };
       trace?.recordRetail(diagnostic);
       throw new RetailItemFactsError(proof.documentTime);
@@ -698,9 +1258,13 @@ export async function readResilientRetailItems(
       return first;
     };
 
-    // The modern purchasedItems layout omits the quantity badge for one unit.
-    // This convention applies only after every row and field has an owner.
-    const quantity = row.quantity === null ? 1 : read(row.quantity, "quantity");
+    // The shipment variant can retain an empty slot for the same omitted badge.
+    // Both forms use the layout convention after merchandise ownership succeeds.
+    let quantity = 1;
+    if (row.quantity && !row.quantity.emptyPlaceholder) {
+      quantity = read(row.quantity.representations, "quantity");
+      quantityEvidence.state = "explicit-valid";
+    }
     const unit = read(row.unitPrice, "unit-price");
     const total = unit * quantity;
     if (
