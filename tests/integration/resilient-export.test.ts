@@ -57,8 +57,11 @@ const detail = readFileSync(
 const shipmentDetail = readFileSync(
   join(__dirname, "fixtures", "order-detail-in-shipment-retail.html"),
   "utf8",
-);
+).replace(/\r\n/g, "\n");
 const blankQuantity = '<div data-component="quantity" aria-label=""></div>';
+const emptyClassQuantity = '<div class="" data-component="quantity"> \t\n </div>';
+const explicitOne = '<div data-component="quantity">1</div>';
+const explicitTwo = '<div data-component="quantity">Qty: 2</div>';
 const shipmentCard = '<div data-component="orderCard">';
 function card(
   n: number,
@@ -1415,6 +1418,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     ["shipment wrapper with omitted badge", shipmentDetail.replace(blankQuantity, "")],
     ["blank slot without an order-card wrapper", shipmentDetail.replace(shipmentCard, "<div>")],
     ["shipment wrapper and blank slot together", shipmentDetail],
+    ["shipment wrapper and bare slot", shipmentDetail.replace(blankQuantity, '<div data-component="quantity"></div>')],
     ["different intervening wrappers and explicit quantity", shipmentDetail
       .replace('<div class="fictional-shipment-shell">', "<div><article><aside>")
       .replace("</section>\n      </div>", "</section></aside></article></div>")
@@ -1434,6 +1438,28 @@ testBrowser("resilient producer with offline Chromium", () => {
     expect(testRun.write).toHaveBeenCalledTimes(1);
     expect(testRun.reportPending).not.toHaveBeenCalled();
     expect(testRun.fatalReports).toHaveLength(0);
+  });
+
+  test.each([
+    ["slot alone", emptyClassQuantity, 1, 42.5, "₹45.00"],
+    ["slot before the explicit badge", emptyClassQuantity + explicitTwo, 2, 85, "₹87.50"],
+    ["slot after the explicit badge", explicitTwo + emptyClassQuantity, 2, 85, "₹87.50"],
+    ["slot at the declaration limit", explicitTwo.repeat(7) + emptyClassQuantity, 2, 85, "₹87.50"],
+  ])("verifies an empty-class quantity %s", async (_name, markup, quantity, itemTotal, grandTotal) => {
+    const html = shipmentDetail.replace(blankQuantity, markup)
+      .replace("Subtotal:</div><div>₹42.50", "Subtotal:</div><div>₹" + itemTotal.toFixed(2))
+      .replace("₹45.00", grandTotal);
+    respond = url => isList(url)
+      ? { html: card(1, 3, "", "", "Total " + grandTotal) + end }
+      : { html };
+    const testRun = run();
+    const result = await testRun.promise;
+    expect(result.disposition).toBe("complete");
+    expect(result.outcomes).toMatchObject([{
+      status: "verified", order: { items: [{ quantity, unitPrice: 42.5, itemTotal }] },
+    }]);
+    expect(testRun.write).toHaveBeenCalledTimes(1);
+    expect(testRun.reportPending).not.toHaveBeenCalled();
   });
 
   test("preserves repeated ASINs, zero lines and explicit quantity across multiple shipment grids", async () => {
@@ -1467,6 +1493,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     ["summary inside the wrapper", shipmentDetail.replace(shipmentCard, shipmentCard + '<aside data-component="orderSummary">Fictional summary</aside>'), "SYSTEMIC_FAILURE", "order-summary"],
     ["unrecognized shipment structure", shipmentDetail.replace("shipmentsLeftGrid", "unrecognizedGrid"), "SYSTEMIC_FAILURE", "order-card-component"],
     ["unowned field between the wrapper and shipment", shipmentDetail.replace(shipmentCard, shipmentCard + '<div data-component="unitPrice">₹0</div>'), "SYSTEMIC_FAILURE", undefined],
+    ["unowned decorative-looking slot", shipmentDetail.replace(shipmentCard, shipmentCard + emptyClassQuantity), "SYSTEMIC_FAILURE", undefined],
     ["unowned link between the wrapper and shipment", shipmentDetail.replace(shipmentCard, shipmentCard + '<a href="/dp/B000000502">Unowned fictional item</a>'), "SYSTEMIC_FAILURE", undefined],
     ["extra zero-priced row", shipmentDetail.replace(blankQuantity, blankQuantity + '</div><div class="a-fixed-left-grid"><div data-component="unitPrice">₹0</div>'), "SYSTEMIC_FAILURE", undefined],
   ])("keeps %s fatal and vetoes an earlier verified order", async (_name, html, reason, selector) => {
@@ -1543,30 +1570,97 @@ testBrowser("resilient producer with offline Chromium", () => {
   });
 
   test.each([
-    ["absent", shipmentDetail.replace(blankQuantity, "").replace("INR 42.50", "INR 42.51"), "RETAIL_PRICE_CONFLICT"],
-    ["provably-empty", shipmentDetail.replace("INR 42.50", "INR 42.51"), "RETAIL_PRICE_CONFLICT"],
+    ["malformed explicit data", emptyClassQuantity + '<span data-component="quantity">1-2</span>', 2],
+    ["hidden explicit data", emptyClassQuantity + '<span data-component="quantity" hidden>1</span>', 2],
+    ["conflicting explicit data", emptyClassQuantity + explicitOne + explicitTwo, 3, "RETAIL_QUANTITY_CONFLICT"],
+    ["two empty-class slots", emptyClassQuantity.repeat(2) + explicitOne, 3],
+    ["mixed bare and empty-class slots", emptyClassQuantity + '<div data-component="quantity"></div>' + explicitOne, 3],
+    ["nonempty class", emptyClassQuantity.replace('class=""', 'class="unknown"') + explicitOne, 2],
+    ["whitespace-only class", emptyClassQuantity.replace('class=""', 'class=" "') + explicitOne, 2],
+    ["unexpected attribute", emptyClassQuantity.replace('class=""', 'class="" data-note=""') + explicitOne, 2],
+    ["nonblank child", emptyClassQuantity.replace("</div>", "<em>unknown</em></div>") + explicitOne, 2],
+    ["non-ASCII whitespace text", emptyClassQuantity.replace("</div>", "&nbsp;</div>") + explicitOne, 2],
+    ["generated content", emptyClassQuantity + explicitOne + '<style>[data-component="quantity"][class=""]::before { content: "2"; }</style>', 2],
+    ["hidden slot", emptyClassQuantity.replace('class=""', 'class="" hidden') + explicitOne, 2],
+    ["nested slot", explicitOne.replace("</div>", emptyClassQuantity + "</div>"), 2],
+    ["alternate sibling", emptyClassQuantity + explicitOne + '<span data-qty="1"></span>', 3, "RETAIL_QUANTITY_FORMAT", false, 1],
+    ["inert declaration", emptyClassQuantity + explicitOne + '<template>' + explicitOne + '</template>', 3, "RETAIL_QUANTITY_FORMAT", false, 1],
+    ["sole active declaration is inert", emptyClassQuantity + '<template>' + explicitOne + '</template>', 2, "RETAIL_QUANTITY_FORMAT", false, 1],
+    ["blank text above the limit", emptyClassQuantity.replace("</div>", " ".repeat(201) + "</div>") + explicitOne, 2, "RETAIL_QUANTITY_FORMAT", true],
+    ["raw declarations above the limit", explicitOne.repeat(8) + emptyClassQuantity, 9, "RETAIL_QUANTITY_FORMAT", true],
+    ["explicit representations above the limit", emptyClassQuantity +
+      '<div data-component="quantity">1' + '<span aria-label="1"></span>'.repeat(8) + '</div>', 2, "RETAIL_QUANTITY_FORMAT", true],
+    ["incomplete template scan", emptyClassQuantity + explicitOne + "<template>" + "<i></i>".repeat(101) + "</template>", 2, "RETAIL_QUANTITY_FORMAT", true],
+  ])("keeps %s pending with an otherwise reconcilable quantity", async (
+    _name, quantity, rootCount, reason = "RETAIL_QUANTITY_FORMAT", omitted = false, blockedCount?: number,
+  ) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
+      { html: shipmentDetail.replace(blankQuantity, quantity) };
+    const testRun = run();
+    expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
+    expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
+      retail: expect.objectContaining({
+        field: "quantity", reason, quantityEvidence: { state: "present-unusable", rootCount },
+        ...(omitted ? { omitted: true } : {}),
+        ...(blockedCount !== undefined ? { blockedCount } : {}),
+      }),
+    }));
+    expect(testRun.fatalReports).toHaveLength(0);
+  });
+
+  test("does not treat a slot in an ordinary purchased-items row as decorative", async () => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : {
+      html: shipmentDetail.replace(shipmentCard, "<div>").replace("shipmentsLeftGrid", "fictionalGrid")
+        .replace(blankQuantity, emptyClassQuantity + explicitOne),
+    };
+    const testRun = run();
+    expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
+    expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
+      retail: expect.objectContaining({
+        reason: "RETAIL_QUANTITY_FORMAT", quantityEvidence: { state: "present-unusable", rootCount: 2 },
+      }),
+    }));
+  });
+
+  test("vetoes publication when the detail scan exceeds its traversal bound", async () => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : {
+      html: shipmentDetail.replace(blankQuantity, emptyClassQuantity + explicitOne + "<i></i>".repeat(24001)),
+    };
+    const testRun = run();
+    await expect(testRun.promise).rejects.toMatchObject({ reason: "ROUTE_UNSAFE" });
+    expect(testRun.write).not.toHaveBeenCalled();
+    expect(testRun.reportPending).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["absent", shipmentDetail.replace(blankQuantity, "").replace("INR 42.50", "INR 42.51"), "RETAIL_PRICE_CONFLICT", 0],
+    ["provably-empty", shipmentDetail.replace(blankQuantity, emptyClassQuantity)
+      .replace("INR 42.50", "INR 42.51"), "RETAIL_PRICE_CONFLICT", 1],
     ["explicit-valid", shipmentDetail.replace(blankQuantity, '<div data-component="quantity">1</div>')
-      .replace("INR 42.50", "Line total: INR 42.50"), "RETAIL_PRICE_FORMAT"],
-    ["provably-empty", shipmentDetail.replace(blankQuantity, blankQuantity + '<div data-component="lineTotal">₹42.51</div>'), "RETAIL_LINE_TOTAL_CONFLICT"],
-  ])("retains quantity state %s when independent price evidence fails", async (state, html, reason) => {
+      .replace("INR 42.50", "Line total: INR 42.50"), "RETAIL_PRICE_FORMAT", 1],
+    ["explicit-valid", shipmentDetail.replace(blankQuantity, explicitOne + emptyClassQuantity +
+      '<div data-component="lineTotal">₹42.51</div>'), "RETAIL_LINE_TOTAL_CONFLICT", 2],
+  ])("retains quantity state %s when independent price evidence fails", async (state, html, reason, rootCount) => {
     respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html };
     const testRun = run();
     expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
     expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
-      retail: expect.objectContaining({ reason, quantityEvidence: expect.objectContaining({ state }) }),
+      retail: expect.objectContaining({ reason, quantityEvidence: { state, rootCount } }),
     }));
   });
 
   test("a proven empty badge cannot override the independent Grand Total reconciliation", async () => {
     respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } :
-      { html: shipmentDetail.replace("₹45.00", "₹45.02") };
+      { html: shipmentDetail.replace(blankQuantity, emptyClassQuantity).replace("₹45.00", "₹45.02") };
     const result = await run().promise;
     expect(result.outcomes).toMatchObject([{ status: "unresolved", reason: "TOTAL_MISMATCH" }]);
   });
 
   test("mixed orders retain separately attributed pending evidence before resetting the trace", async () => {
-    respond = url => isList(url) ? { html: card(1) + card(2) + card(3) + end } :
-      url.searchParams.get("orderID") === id(2) ? conventional(url) :
+    respond = url => isList(url) ? { html: card(1) + card(2, 3, "", "", "Total ₹45.00") + card(3) + end } :
+      url.searchParams.get("orderID") === id(2) ? {
+        html: shipmentDetail.replace(id(1), id(2)).replace(blankQuantity, emptyClassQuantity + explicitOne),
+      } :
       pendingDetail(url, url.searchParams.get("orderID") === id(1) ? "1-2" : "Qty: 3.5");
     const testRun = run();
     const result = await testRun.promise;
@@ -1575,6 +1669,7 @@ testBrowser("resilient producer with offline Chromium", () => {
     expect(result.outcomes).toEqual([
       pendingOutcome(1), expect.objectContaining({ orderId: id(2), status: "verified" }), pendingOutcome(3),
     ]);
+    expect(result.outcomes[1]).toMatchObject({ order: { items: [{ quantity: 1, itemTotal: 42.5 }] } });
     expect(testRun.write).toHaveBeenCalledTimes(1);
     expect(testRun.reportPending.mock.calls.map(([report]) => report)).toMatchObject([
       { order: { orderId: id(1), orderIndex: 0 }, pending: { reason: "RETAIL_ITEM_FACTS_UNVERIFIED",
@@ -1697,7 +1792,7 @@ testBrowser("resilient producer with offline Chromium", () => {
       if (isList(url)) return { html: card(1) + end };
       if (faultActive && fault === "failed main request") return { abort: true };
       if (faultActive && fault === "rate limited") return { status: 429 };
-      return { html: shipmentDetail.replace(blankQuantity, '<div data-component="quantity">1-2</div>') };
+      return { html: shipmentDetail.replace(blankQuantity, emptyClassQuantity + '<div data-component="quantity">1-2</div>') };
     };
     const page = await context.newPage();
     const original = page.evaluate.bind(page);
@@ -1744,14 +1839,19 @@ testBrowser("resilient producer with offline Chromium", () => {
       expect(testRun.fatalReports[0]).toMatchObject({ retail: { actual: [{ excerpt: "1-2" }] } });
   }, 20000);
 
-  test("a fatal order after a pending order vetoes the entire batch", async () => {
-    respond = url => isList(url) ? { html: card(1) + card(2) + end } :
-      url.searchParams.get("orderID") === id(1) ? pendingDetail(url) : { status: 429 };
+  test("a fatal order after a verified slot and a pending order vetoes the entire batch", async () => {
+    respond = url => {
+      if (isList(url)) return { html: card(1, 3, "", "", "Total ₹45.00") + card(2) + card(3) + end };
+      const orderId = url.searchParams.get("orderID");
+      if (orderId === id(1)) return { html: shipmentDetail.replace(blankQuantity, emptyClassQuantity + explicitOne) };
+      if (orderId === id(2)) return pendingDetail(url);
+      return { status: 429 };
+    };
     const testRun = run();
     await expect(testRun.promise).rejects.toMatchObject({ reason: "SYSTEMIC_FAILURE" });
     expect(testRun.reportPending).toHaveBeenCalledTimes(1);
     expect(testRun.write).not.toHaveBeenCalled();
-    expect(testRun.fatalReports[0].order?.orderId).toBe(id(2));
+    expect(testRun.fatalReports[0].order?.orderId).toBe(id(3));
     expect(testRun.fatalReports[0].retail).toBeUndefined();
   });
 

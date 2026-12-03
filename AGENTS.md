@@ -138,19 +138,26 @@ every credible row, including repeated ASINs and explicit zero. Only the
 recognized purchased-items layout supports the omitted badge convention.
 For the semantic order-card exception, bind current shipments and shipment
 grids to a proven conventional detail route, rendered identity and Grand Total.
-Check all ancestors and the full merchandise partition. A single bare, current
-quantity DIV in an owned shipment row can represent the omitted badge when
-bounded raw nodes and attributes prove the slot is blank. Hidden, alternate,
-contradictory and truncated declarations cannot establish omission. Keep scope
-boundary identifiers and quantity evidence states in the typed private report.
+Check all ancestors and the full merchandise partition. A single current
+quantity DIV in an owned shipment row can be decorative when bounded raw nodes
+and attributes prove the slot is blank. Accept an optional `class=""` on that
+slot with the existing blank-label and ASCII whitespace checks. The sole
+proven slot can represent the omitted badge. Beside a valid explicit badge the
+slot contributes to raw declaration limits and diagnostic rootCount, while the
+explicit declaration supplies quantity. Multiple slots and hidden, alternate,
+inert, malformed, contradictory or truncated quantity evidence still fail.
+Keep scope boundary identifiers and quantity evidence states in the typed
+private report.
 Unverified owned quantity or price can yield `RETAIL_ITEM_FACTS_UNVERIFIED` only
 after complete discovery and authoritative detail identity, total and final
 navigation and health checks. Save protected pending evidence before advancing
 the per-order trace. Later systemic failure vetoes batch publication.
 Keep strict and Amazon Now extraction separate from this retail change.
 Before live use, a reviewed PAL companion release must support the expanded
-v3 reason enum and pin the reviewed producer tree. Rollback must account for
-persisted reasons. See the README for compatibility and rollback.
+v3 reason enum. Repin the deployed companion to the exact corrected tree only
+after independent producer acceptance and separate repin review. Merge and
+deployment require separate approval. Rollback must account for persisted
+reasons. See the README for compatibility and rollback.
 
 Use invented offline fixtures, not saved account HTML, for regression tests.
 Itinerary text, passenger/ticket/payment data and actual order identities must
