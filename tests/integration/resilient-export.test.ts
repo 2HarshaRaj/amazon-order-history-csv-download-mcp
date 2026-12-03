@@ -62,6 +62,10 @@ const blankQuantity = '<div data-component="quantity" aria-label=""></div>';
 const emptyClassQuantity = '<div class="" data-component="quantity"> \t\n </div>';
 const explicitOne = '<div data-component="quantity">1</div>';
 const explicitTwo = '<div data-component="quantity">Qty: 2</div>';
+const observedQuantityBadge = '<div class="od-item-view-qty"><span>2</span></div>';
+const itemImageComponent = '<div data-component="itemImage">';
+const shipmentWithImageBadge = (badge: string): string =>
+  shipmentDetail.replace(itemImageComponent, itemImageComponent + badge);
 const shipmentCard = '<div data-component="orderCard">';
 function card(
   n: number,
@@ -1462,6 +1466,56 @@ testBrowser("resilient producer with offline Chromium", () => {
     expect(testRun.reportPending).not.toHaveBeenCalled();
   });
 
+  test.each([
+    ["in the row after the slot", shipmentDetail.replace(blankQuantity, emptyClassQuantity + observedQuantityBadge)],
+    ["in the row before the slot", shipmentDetail.replace(blankQuantity, observedQuantityBadge + emptyClassQuantity)],
+    ["in the image component after the slot", shipmentWithImageBadge(observedQuantityBadge)
+      .replace(blankQuantity, "").replace(itemImageComponent, emptyClassQuantity + itemImageComponent)],
+    ["in the image component before the slot", shipmentWithImageBadge(observedQuantityBadge)
+      .replace(blankQuantity, emptyClassQuantity)],
+  ])("retains the observed quantity badge %s", async (_name, detailWithBadge) => {
+    const html = detailWithBadge
+      .replace("Subtotal:</div><div>₹42.50", "Subtotal:</div><div>₹85.00")
+      .replace("₹45.00", "₹87.50")
+      .replace('<div data-component="unitPrice">',
+        '<div data-component="lineTotal">₹85.00</div><div data-component="unitPrice">');
+    respond = url => isList(url)
+      ? { html: card(1, 3, "", "", "Total ₹87.50") + end }
+      : { html };
+    const testRun = run();
+    const result = await testRun.promise;
+    expect(result.disposition).toBe("complete");
+    expect(result.outcomes).toMatchObject([{
+      status: "verified",
+      order: { orderTotal: 87.5, items: [{ quantity: 2, unitPrice: 42.5, itemTotal: 85 }] },
+    }]);
+    expect(testRun.write).toHaveBeenCalledTimes(1);
+    expect(testRun.reportPending).not.toHaveBeenCalled();
+    expect(testRun.fatalReports).toHaveLength(0);
+  });
+
+  test.each([
+    ["a hidden badge in the image component", shipmentWithImageBadge(
+      observedQuantityBadge.replace('class="od-item-view-qty"', 'class="od-item-view-qty" hidden'),
+    ).replace(blankQuantity, emptyClassQuantity), "RETAIL_QUANTITY_FORMAT", 2],
+    ["a hidden value in the badge", shipmentDetail.replace(blankQuantity,
+      emptyClassQuantity + observedQuantityBadge.replace("<span>", "<span hidden>"),
+    ), "RETAIL_QUANTITY_FORMAT", 2],
+    ["conflicting badges in the image component and row", shipmentWithImageBadge(observedQuantityBadge)
+      .replace(blankQuantity, emptyClassQuantity + observedQuantityBadge.replace(">2<", ">1<")),
+      "RETAIL_QUANTITY_CONFLICT", 3],
+  ])("does not verify the observed quantity layout with %s", async (_name, html, reason, rootCount) => {
+    respond = url => isList(url) ? { html: card(1, 3, "", "", "Total ₹45.00") + end } : { html };
+    const testRun = run();
+    expect((await testRun.promise).outcomes).toEqual([pendingOutcome(1)]);
+    expect(testRun.reportPending).toHaveBeenCalledWith(expect.objectContaining({
+      retail: expect.objectContaining({
+        field: "quantity", reason, quantityEvidence: { state: "present-unusable", rootCount },
+      }),
+    }));
+    expect(testRun.fatalReports).toHaveLength(0);
+  });
+
   test("preserves repeated ASINs, zero lines and explicit quantity across multiple shipment grids", async () => {
     const additionalRow = (quantity: string, amount: number): string =>
       '<div class="a-fixed-left-grid"><div data-component="itemTitle">' +
@@ -1638,6 +1692,8 @@ testBrowser("resilient producer with offline Chromium", () => {
       .replace("INR 42.50", "INR 42.51"), "RETAIL_PRICE_CONFLICT", 1],
     ["explicit-valid", shipmentDetail.replace(blankQuantity, '<div data-component="quantity">1</div>')
       .replace("INR 42.50", "Line total: INR 42.50"), "RETAIL_PRICE_FORMAT", 1],
+    ["provably-empty", shipmentDetail.replace(blankQuantity, blankQuantity +
+      '<div data-component="lineTotal">₹42.51</div>'), "RETAIL_LINE_TOTAL_CONFLICT", 1],
     ["explicit-valid", shipmentDetail.replace(blankQuantity, explicitOne + emptyClassQuantity +
       '<div data-component="lineTotal">₹42.51</div>'), "RETAIL_LINE_TOTAL_CONFLICT", 2],
   ])("retains quantity state %s when independent price evidence fails", async (state, html, reason, rootCount) => {
