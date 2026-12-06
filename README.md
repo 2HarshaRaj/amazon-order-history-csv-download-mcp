@@ -1550,14 +1550,18 @@ parent and supported TypeScript versions before changing the tooling.
 A fresh audit may report new findings. npm does not audit the bundled
 Chromium binary.
 
-#### Windows `cross-spawn` remediation (Issue #42)
+#### Windows `cross-spawn` remediation
 
-The lockfile resolves `cross-spawn` to 7.1.0, the first patched 7.x release
-for CVE-2026-137199. The SDK 1.32.0, ESLint 8.57.1, and Jest's transitive
-Execa 5.1.1 all use the same installed copy. Their declared ranges accept
-7.1.0. The previous resolution was 7.0.6. The advisory concerns Windows
-applications that pass untrusted arguments to a batch-command launch through
-the affected spawning library. [GitHub security advisory](https://github.com/advisories/GHSA-ghv9-86vm-4v8m).
+Issue #42 moved `cross-spawn` from 7.0.6 to 7.1.0 for CVE-2026-137199.
+The lockfile now resolves 7.1.2. Version 7.1.1 first patched CVE-2026-137197,
+and 7.1.2 lets batch files found on Windows PATH locate their own directory.
+The SDK 1.32.0, ESLint 8.57.1, and Jest's transitive
+Execa 5.1.1 all use the same installed copy within their existing ranges.
+The newer advisory concerns Windows applications that pass untrusted
+arguments when starting a batch command through the affected library.
+[CVE-2026-137199 advisory](https://github.com/advisories/GHSA-ghv9-86vm-4v8m),
+[CVE-2026-137197 advisory](https://github.com/advisories/GHSA-w3gc-668g-rf8f),
+[7.1.2 release notes](https://github.com/moxystudio/node-cross-spawn/releases/tag/v7.1.2).
 
 The reviewed Windows coordinated launcher calls `node.exe`. Its coordinator
 starts the exporter through Node's built-in `execFile(process.execPath, ...)`.
@@ -1571,11 +1575,12 @@ Third-party MCP host behavior and other SDK client use remain outside this
 assessment. [Reviewed Windows launcher](https://github.com/2HarshaRaj/personal-automation-library/blob/8c3f46ee490332a175bd405f48c171fc2f7583d5/amazon-orders/windows/Invoke-AmazonOrdersCatchUp.ps1#L324-L345),
 [reviewed coordinator](https://github.com/2HarshaRaj/personal-automation-library/blob/8c3f46ee490332a175bd405f48c171fc2f7583d5/amazon-orders/src/coordinated-cli.js#L59-L70).
 
-The locked runtime audit reported zero findings after the update. The full
-audit reported these 13 development-only package entries. Tooling use can
-expose the findings when development or CI processes untrusted source,
-configuration, patterns, or cache files. The audited producer runtime tree
-does not contain these entries.
+The December 6, 2026 audit of the 7.1.2 lock reported zero runtime findings.
+The full audit reported 36 development-only package entries, including
+findings inherited from dependencies (11 high, 24 moderate, 1 low). The
+earlier audit recorded 13 entries. The tooling risks below still apply when
+development or CI processes untrusted source, configuration, patterns, or
+cache files. Run a fresh audit for each reviewed deployment.
 
 | Severity | Packages and development exposure | Follow-up priority |
 | --- | --- | --- |
